@@ -1584,6 +1584,7 @@ fn is_previews_key(key: &str, keys: &[String], typing: bool) -> bool {
 
 /// A pane's own filter strip is there when it was opened, and as long as something of it still filters the pane: files would be missing
 /// with nothing to say why (a pane that was filtered before it had a strip of its own).
+#[cfg(test)]
 fn filter_row_shown(opened: bool, has_text: bool, has_choices: bool) -> bool {
     opened || has_text || has_choices
 }
@@ -2567,18 +2568,12 @@ pub struct FolderView {
     /// Shown by the Open/Save dialog: opening a file picks it instead.
     picking: bool,
     picker_links: picker_links::Targets,
-    /// `filter.query` was typed into the filter strip, not the search box: the two share it, and a tab brought back to the front
-    /// gives it back to the one that wrote it (it went to the search box, whose closing then emptied the filter).
+    /// The unified search/filter query text as typed (`kind:` stays unexpanded here).
+    pub(crate) typed_query: String,
+    /// Whether the last query came from the legacy filter bar (kept false in the unified panel).
     pub(crate) query_by_filter: bool,
-    /// The filter strip over this pane was opened (Settings → `dual_pane_own_toolbar`: each pane of a split tab has its own; the one
-    /// shared strip is the window's). See [`Self::filter_row_shown`].
-    pub(crate) filter_row: bool,
-    /// The search box's text as it was typed (`filter.query` has "kind:video" as the list of that kind's extensions).
-    typed_query: String,
-    /// What the filter strip is set to for this tab (`filter.picks` is what the list makes of it).
-    pub(crate) choices: crate::workspace::filter_strip::Choices,
-    /// What `filter.picks` was made from; `None` when it is to be made again, as after a change of the tags.
-    pub(crate) picks_made_for: Option<(crate::workspace::filter_strip::Choices, Location)>,
+    /// When the unified query's relative date presets (`dm:7d`, `dc:24h`) were anchored.
+    pub(crate) query_anchor_ms: Option<i64>,
     /// A recent item of the Home page pressed with the left button, and where: moved far enough, it is dragged out (`drag_paths_out`).
     home_press: Option<(PathBuf, Point<Pixels>)>,
     /// An item of a column beside the list's own pressed with the left button, and where (Columns): moved far enough, it is dragged out
@@ -2955,7 +2950,13 @@ impl FolderView {
         cx.observe_global::<crate::tags::Tags>(|this, cx| {
             // (a sort by tag makes its ranks again; any other key: one comparison)
             this.sortx_tags_changed(cx);
-            this.picks_made_for = None;
+            if this.filter.compiled.as_ref().is_some_and(|c| c.compiled.needs_tags()) {
+                let raw = this.typed_query.clone();
+                let anchor = this.query_anchor_ms.unwrap_or_else(|| chrono::Utc::now().timestamp_millis());
+                let keep_folders = !matches!(this.location(), Location::Search { .. });
+                this.filter.compiled = crate::workspace::search_filter_panel::compile_filter(&raw, anchor, keep_folders, this.location(), &cx.global::<crate::tags::Tags>().0);
+                this.rebuild_visible();
+            }
             if let Location::Tag(id) = this.location().clone() {
                 let tags = &cx.global::<crate::tags::Tags>().0;
                 // (a tag deleted while its page is open: `load` takes the tab Home)
@@ -3194,11 +3195,9 @@ impl FolderView {
             from_session: false,
             picking: false,
             picker_links: Default::default(),
-            query_by_filter: false,
-            filter_row: false,
             typed_query: String::new(),
-            choices: Default::default(),
-            picks_made_for: None,
+            query_by_filter: false,
+            query_anchor_ms: None,
             home_press: None,
             side_press: None,
             right_press: None,
@@ -3507,6 +3506,9 @@ impl FolderView {
         self.arm_nav_anim(anim_kind);
         self.history.navigate(to);
         self.filter.query.clear();
+        self.filter.compiled = None;
+        self.typed_query.clear();
+        self.query_anchor_ms = None;
         self.load(cx);
     }
 
@@ -3777,7 +3779,7 @@ impl FolderView {
     /// What a listing without a single item says.
     fn empty_text(&self) -> &'static str {
         // (a search that found nothing is no empty folder)
-        if self.filter.query.is_empty() && self.filter.picks.is_empty() && !matches!(self.location(), Location::Search { .. }) {
+        if !self.has_active_query() && self.filter.picks.is_empty() && !matches!(self.location(), Location::Search { .. }) {
             t!("Bu klasör boş")
         } else {
             t!("Eşleşen öğe yok")
@@ -3787,8 +3789,8 @@ impl FolderView {
     /// The line under [`Self::empty_text`]: text typed in the search box only filters the open folder until Enter is pressed, and
     /// with nothing found here the search looked broken (issue 8000). Not for the filter bar, whose Enter searches nothing.
     fn empty_hint(&self) -> &'static str {
-        if enter_searches_on(self.location(), &self.filter.query, self.query_by_filter) {
-            t!("Alt klasörlerde de aramak için Enter'a basın")
+        if enter_searches_on(self.location(), self.active_query_text(), self.query_by_filter) {
+            t!("Alt klasörlerde de aramak için Ctrl+Enter'a basın")
         } else {
             ""
         }
@@ -5626,11 +5628,15 @@ impl FolderView {
             let include_hidden = self.filter.show_hidden;
             let use_index = cx.global::<crate::settings::Settings>().search_index;
             let max_results = cx.global::<crate::settings::Settings>().search_max_results.max(1);
-            // "tag:Kırmızı" / "etiket:kırmızı": tagged items under this folder (Files' tag: query)
-            let tag_paths: Option<Vec<PathBuf>> = {
-                let lower = rf_core::entry::fold_case(&query);
+            let parsed_query = crate::workspace::search_filter_panel::parse_query(&query);
+            let anchor_ms = self.query_anchor_ms.unwrap_or_else(|| chrono::Utc::now().timestamp_millis());
+            let compiled = Arc::new(parsed_query.compile(anchor_ms, false, &crate::search_kinds::exts_for_kind));
+            // Keep the legacy boolean `tag:kırmızı AND iş` / `etiket:` evaluator for pure tag expressions.
+            let lower = rf_core::entry::fold_case(&query);
+            let bool_tag_expr = (lower.starts_with("tag:") || lower.starts_with("etiket:"))
+                && (lower.contains(" and ") || lower.contains(" or ") || lower.contains(" not ") || lower.starts_with("etiket:"));
+            let tag_paths: Option<Vec<PathBuf>> = if bool_tag_expr {
                 lower.strip_prefix("tag:").or_else(|| lower.strip_prefix("etiket:")).map(|expr| {
-                    // "tag:kırmızı AND iş", "tag:kırmızı OR mavi NOT bitti" (left to right)
                     let store = &cx.global::<crate::tags::Tags>().0;
                     let with = |name: &str| -> Vec<PathBuf> {
                         store
@@ -5643,7 +5649,24 @@ impl FolderView {
                     let all = || -> Vec<PathBuf> { store.defs.iter().flat_map(|d| store.paths_with(d.id)).collect() };
                     crate::tags::eval_query(&crate::tags::parse_query(expr), &with, &all)
                 })
+            } else {
+                None
             };
+            // Snapshot normalized path -> tag names when a unified search mixes `tag:` with other predicates.
+            let tag_map: Option<Arc<std::collections::HashMap<String, Vec<String>>>> = (tag_paths.is_none() && compiled.needs_tags()).then(|| {
+                let store = &cx.global::<crate::tags::Tags>().0;
+                let mut map = std::collections::HashMap::with_capacity(store.items.len());
+                for item in store.items.values() {
+                    let names: Vec<String> = item
+                        .tags
+                        .iter()
+                        .filter_map(|id| store.defs.iter().find(|d| d.id == *id))
+                        .flat_map(|d| [d.name.clone(), crate::i18n::td(&d.name).to_string()])
+                        .collect();
+                    map.insert(rf_core::navtree::norm(&item.path), names);
+                }
+                Arc::new(map)
+            });
             std::thread::Builder::new()
                 .name("rf-search".into())
                 .spawn(move || {
@@ -5684,8 +5707,8 @@ impl FolderView {
                     // inside an archive there is nothing on the disk to search: its entries are (issue 2993)
                     if let Some((archive, inner)) = crate::archive_view::split(&root) {
                         let (archive, inner) = crate::archive_view::resolved(archive, inner);
-                        let matcher = rf_win::search::Matcher::new(&crate::search_kinds::expand(&query));
-                        let r = crate::archive_view::search_inside(&archive, &inner, &root, &|n| matcher.is_match(n), max_results).map(|hits| {
+                        let c = compiled.clone();
+                        let r = crate::archive_view::search_inside(&archive, &inner, &root, &|n| c.matches_name(n, false), max_results).map(|hits| {
                             let n = hits.len();
                             let (es, ps): (Vec<_>, Vec<Arc<std::path::Path>>) = hits.into_iter().map(|(e, p)| (e, p.into())).unzip();
                             let _ = tx.unbounded_send(Msg::Hits(es, ps));
@@ -5700,7 +5723,7 @@ impl FolderView {
                         if room == 0 {
                             break;
                         }
-                        match search_under(root, &query, include_hidden, use_index, room, &tx, &cancel) {
+                        match search_under(root, &query, &compiled, tag_map.as_deref(), include_hidden, use_index, room, &tx, &cancel) {
                             Some(Ok(n)) => total += n,
                             Some(Err(e)) => last_err = Some(e),
                             None => return,
@@ -6438,12 +6461,13 @@ impl FolderView {
                     compute_view_ranked(&self.entries, &self.filter, self.sort, self.sort_then, self.group, extra, ranks.as_deref().map(|r| r.as_slice()))
                 }
             };
-            let tagged = self.filter.picks.tagged_paths();
+            let tagged = self.filter.picks.tagged_paths().or_else(|| self.filter.compiled.as_ref().and_then(|c| c.tagged_paths.as_deref()));
+            let invert_tagged = self.filter.picks.without_tagged || self.filter.compiled.as_ref().is_some_and(|c| c.invert_tagged);
             if tagged.is_some() || self.picker_links.active() {
                 let keep = |i: u32| {
                     let e = &self.entries[i as usize];
                     self.keeps_picker_link(i, e, &self.filter) && (e.is_dir() || tagged.is_none_or(|paths| {
-                        self.path_of(i).is_some_and(|p| paths.contains(&rf_core::navtree::norm(&p)) != self.filter.picks.without_tagged)
+                        self.path_of(i).is_some_and(|p| paths.contains(&rf_core::navtree::norm(&p)) != invert_tagged)
                     }))
                 };
                 view_of_kept(&self.entries, view.sorted, Some(&keep), &self.filter, self.sort, self.sort_then, self.group, extra)
@@ -6602,7 +6626,8 @@ impl FolderView {
                 if v.len == self.entries.len()
                     && v.spec == (self.filter.clone(), self.sort, self.group, self.sort_then)
                     && !self.group.needs_extra()
-                    && self.filter.picks.tagged_paths().is_none() =>
+                    && self.filter.picks.tagged_paths().is_none()
+                    && self.filter.compiled.as_ref().is_none_or(|c| c.tagged_paths.is_none()) =>
             {
                 if self.picker_links.active() {
                     // The listing thread knew the sort order before we knew which shortcuts to keep.
@@ -7368,58 +7393,32 @@ impl FolderView {
         if self.grouped() { self.row_of_vi.get(vi).copied().unwrap_or(vi) } else { vi }
     }
 
-    /// [`set_query`](Self::set_query) from the filter strip.
-    pub(crate) fn set_filter_query(&mut self, q: String, cx: &mut Context<Self>) {
-        self.set_query(q, cx);
-        self.query_by_filter = true;
+    pub(crate) fn active_query_text(&self) -> &str {
+        if !self.typed_query.is_empty() { &self.typed_query } else { &self.filter.query }
     }
 
-    /// Whether something is chosen in the filter strip beside its name box.
-    pub(crate) fn has_choices(&self) -> bool {
-        self.choices != Default::default()
+    pub(crate) fn has_active_query(&self) -> bool {
+        !self.typed_query.trim().is_empty() || !self.filter.query.is_empty() || self.filter.compiled.is_some()
     }
 
-    /// Takes back what was chosen in the filter strip.
-    pub(crate) fn clear_choices(&mut self, cx: &mut Context<Self>) {
-        self.choices = Default::default();
-        self.picks_made_for = None;
-        self.set_picks(Default::default(), cx);
-    }
-
-    /// Whether this pane's own filter strip is there: opened, or the pane is still filtered by it.
-    pub(crate) fn filter_row_shown(&self) -> bool {
-        filter_row_shown(self.filter_row, self.query_by_filter && !self.filter.query.is_empty(), self.has_choices())
-    }
-
-    /// Closes this pane's own filter strip: the pane shows all its files again (the search box's text is not the strip's to clear).
-    pub(crate) fn close_filter_row(&mut self, cx: &mut Context<Self>) {
-        self.filter_row = false;
-        if self.query_by_filter {
-            self.set_query(String::new(), cx);
-        }
-        self.clear_choices(cx);
-        cx.notify();
-    }
-
-    pub(crate) fn set_picks(&mut self, picks: rf_core::entry::Picks, cx: &mut Context<Self>) {
-        if self.filter.picks != picks {
-            self.filter.picks = picks;
-            self.rebuild_visible();
-            cx.notify();
-        }
-    }
-
-    pub fn set_query(&mut self, q: String, cx: &mut Context<Self>) {
+    /// Sets the unified Everything-style query on this tab, compiling it once for single-pass filtering.
+    pub(crate) fn set_unified_query(&mut self, raw: String, anchor_ms: i64, cx: &mut Context<Self>) {
         self.query_by_filter = false;
-        // ("kind:video" is the list of that kind's extensions, here as in the search of the subfolders)
-        let typed = q;
-        let q = crate::search_kinds::expand(&typed);
-        self.typed_query = typed;
-        if self.filter.query != q {
-            self.filter.query = q;
+        let keep_folders = !matches!(self.location(), Location::Search { .. });
+        let compiled = crate::workspace::search_filter_panel::compile_filter(&raw, anchor_ms, keep_folders, self.location(), &cx.global::<crate::tags::Tags>().0);
+        let changed = self.typed_query != raw || self.filter.compiled != compiled || !self.filter.query.is_empty();
+        self.typed_query = raw;
+        self.query_anchor_ms = (!self.typed_query.is_empty()).then_some(anchor_ms);
+        self.filter.query.clear();
+        self.filter.compiled = compiled;
+        if changed {
             self.rebuild_visible();
             cx.notify();
         }
+    }
+
+    pub(crate) fn has_choices(&self) -> bool {
+        self.filter.compiled.as_ref().is_some_and(|c| c.query.active_filter_count() > 0)
     }
 
     /// The place a search with this `root` was started from, for leaving it.
@@ -7431,7 +7430,7 @@ impl FolderView {
     pub(crate) fn search_text(&self) -> Option<&str> {
         match self.location() {
             Location::Search { query, .. } => Some(query),
-            _ => (!self.query_by_filter && !self.filter.query.is_empty()).then_some(&self.typed_query),
+            _ => self.has_active_query().then(|| self.active_query_text()),
         }
     }
 
@@ -7440,19 +7439,26 @@ impl FolderView {
     pub fn live_search(&mut self, root: PathBuf, q: String, cx: &mut Context<Self>) {
         let searching = matches!(self.location(), Location::Search { .. });
         let to = match q.is_empty() {
-            false => Location::Search { root, query: q },
-            true if searching && !root.as_os_str().is_empty() => self.places.read(cx).searched(root),
+            false => Location::Search { root, query: q.clone() },
+            true if searching => self.places.read(cx).searched(root),
             true => return,
         };
         if *self.location() == to {
             return;
         }
-        if searching {
+        if searching && !q.is_empty() {
             self.remember_scroll();
             self.history.replace_current(to);
+            self.typed_query = q;
             self.filter.query.clear();
+            self.filter.compiled = None;
             self.load(cx);
         } else {
+            if q.is_empty() {
+                self.typed_query.clear();
+                self.query_anchor_ms = None;
+                self.filter.compiled = None;
+            }
             self.navigate(to, cx);
         }
     }
@@ -17668,7 +17674,7 @@ impl Render for FolderView {
                     return;
                 }
                 // with nothing selected, a live filter is what Esc takes back next (issue 5204)
-                if escape_clears_filter(this.selected.len(), &this.filter.query) {
+                if escape_clears_filter(this.selected.len(), this.active_query_text()) {
                     cx.emit(FolderEvent::ClearFilter);
                     return;
                 }
@@ -19311,36 +19317,62 @@ mod tagged_hit_tests {
 /// Name-index hits to rows: each path is looked up (size, dates, attributes) on 8 threads, 2 000
 /// at a time, and sent in order; paths gone since they were indexed are left out. Returns how
 /// many were sent.
-fn send_index_hits(paths: &[PathBuf], tx: &mpsc::UnboundedSender<Msg>, cancel: &AtomicBool) -> usize {
+fn send_index_hits_filtered(
+    paths: &[PathBuf],
+    compiled: Option<&rf_core::query::CompiledQuery>,
+    tag_map: Option<&std::collections::HashMap<String, Vec<String>>>,
+    max_results: usize,
+    tx: &mpsc::UnboundedSender<Msg>,
+    cancel: &AtomicBool,
+) -> usize {
     #[cfg(windows)]
     use std::os::windows::fs::MetadataExt;
     let ms = |t: std::io::Result<std::time::SystemTime>| t.ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as i64);
     let row = |p: &PathBuf| -> Option<(Entry, Arc<std::path::Path>)> {
+        if let Some(c) = compiled
+            && let Some(tm) = tag_map
+            && c.needs_tags()
+        {
+            let norm = rf_core::navtree::norm(p);
+            let names: Vec<&str> = tm.get(&norm).map(|v| v.iter().map(String::as_str).collect()).unwrap_or_default();
+            if !c.matches_tag_names(&names) {
+                return None;
+            }
+        }
         let lmeta = std::fs::symlink_metadata(p).ok()?;
         let is_link = lmeta.file_type().is_symlink();
         #[cfg(not(windows))]
         let m = if is_link { std::fs::metadata(p).unwrap_or(lmeta) } else { lmeta };
         #[cfg(windows)]
         let m = lmeta;
-        let kind = if m.is_dir() { rf_core::EntryKind::Dir } else { rf_core::EntryKind::File };
+        let is_dir = m.is_dir();
+        let size = if is_dir { 0 } else { m.len() };
+        let mod_ms = ms(m.modified());
+        let cre_ms = ms(m.created());
         let name = p.file_name()?.to_string_lossy().into_owned();
+        if let Some(c) = compiled
+            && (!c.matches_name(&name, is_dir) || !c.matches_meta(size, mod_ms, cre_ms, is_dir))
+        {
+            return None;
+        }
+        let kind = if is_dir { rf_core::EntryKind::Dir } else { rf_core::EntryKind::File };
         let parent: Arc<std::path::Path> = p.parent().unwrap_or(p).into();
         #[cfg(windows)]
         let attrs = m.file_attributes();
         #[cfg(not(windows))]
         let attrs = {
             let mut a = 0u32;
-            if m.is_dir() { a |= rf_core::entry::attrs::DIRECTORY; }
+            if is_dir { a |= rf_core::entry::attrs::DIRECTORY; }
             if is_link { a |= rf_core::entry::attrs::REPARSE_POINT; }
             a
         };
-        let mut entry = Entry::new(&name, kind, if m.is_dir() { 0 } else { m.len() }, ms(m.modified()), ms(m.created()), attrs);
+        let mut entry = Entry::new(&name, kind, size, mod_ms, cre_ms, attrs);
         entry.link = is_link;
         Some((entry, parent))
     };
     let mut sent = 0usize;
     for batch in paths.chunks(2000) {
-        if cancel.load(Ordering::Relaxed) {
+        if cancel.load(Ordering::Relaxed) || sent >= max_results {
             break;
         }
         let per = batch.len().div_ceil(8).max(1);
@@ -19348,9 +19380,14 @@ fn send_index_hits(paths: &[PathBuf], tx: &mpsc::UnboundedSender<Msg>, cancel: &
             let handles: Vec<_> = batch.chunks(per).map(|c| s.spawn(move || c.iter().filter_map(row).collect::<Vec<_>>())).collect();
             handles.into_iter().map(|h| h.join().unwrap_or_default()).collect()
         });
-        let (es, ps): (Vec<Entry>, Vec<Arc<std::path::Path>>) = parts.into_iter().flatten().unzip();
+        let (mut es, mut ps): (Vec<Entry>, Vec<Arc<std::path::Path>>) = parts.into_iter().flatten().unzip();
+        let room = max_results.saturating_sub(sent);
+        es.truncate(room);
+        ps.truncate(room);
         sent += es.len();
-        let _ = tx.unbounded_send(Msg::Hits(es, ps));
+        if !es.is_empty() {
+            let _ = tx.unbounded_send(Msg::Hits(es, ps));
+        }
     }
     sent
 }
@@ -20021,61 +20058,73 @@ fn separate_folders(folders: Vec<PathBuf>) -> Vec<PathBuf> {
 fn search_under(
     root: &std::path::Path,
     query: &str,
+    compiled: &Arc<rf_core::query::CompiledQuery>,
+    tag_map: Option<&std::collections::HashMap<String, Vec<String>>>,
     include_hidden: bool,
     use_index: bool,
     max_results: usize,
     tx: &mpsc::UnboundedSender<Msg>,
     cancel: &Arc<AtomicBool>,
 ) -> Option<Result<usize, String>> {
-    // 1. our name index (milliseconds) when it covers this folder
-    let glob = query.contains(['*', '?']);
-    // What our own two searches read: "kind:video" as the list of that kind's extensions, so a search by kind
-    // works in every folder. Windows' search (step 2) gets the text as typed: it has its own "kind:".
-    let own = crate::search_kinds::expand(query);
+    let idx_pattern = if compiled.has_regex() {
+        let mut parts = Vec::new();
+        if !compiled.exts.is_empty() {
+            parts.push(format!("ext:{}", compiled.exts.iter().cloned().collect::<Vec<_>>().join(",")));
+        }
+        if !compiled.not_exts.is_empty() {
+            parts.push(format!("-ext:{}", compiled.not_exts.iter().cloned().collect::<Vec<_>>().join(",")));
+        }
+        parts.join(" ")
+    } else {
+        compiled.index_pattern()
+    };
+    let needs_post = compiled.needs_metadata() || compiled.needs_tags() || compiled.has_regex() || compiled.query.entry != rf_core::query::EntryFilter::Any;
+    let index_cap = if needs_post { max_results.saturating_mul(16).max(50_000).min(200_000) } else { max_results };
+    let glob = idx_pattern.contains(['*', '?']);
     let mut seen: Option<std::collections::HashSet<String>> = None;
     let mut found = 0usize;
     let t_index = std::time::Instant::now();
     let _ = tx.unbounded_send(Msg::Stage(SearchStage::Index));
-    // No folder (a search started on Home, issue 377): every drive our name index covers, and only that (there is no
-    // folder to ask Windows' search about or to walk).
+    // No folder (a search started on Home, issue 377): every drive our name index covers, and only that.
     if root.as_os_str().is_empty() {
         let mut paths = Vec::new();
         for (drive, state, _, _) in rf_win::indexer::status() {
             if state == rf_win::indexer::State::Ready
-                && let Some(found) = rf_win::indexer::search(&own, &drive, include_hidden, max_results.saturating_sub(paths.len()))
+                && let Some(found) = rf_win::indexer::search(&idx_pattern, &drive, include_hidden, index_cap.saturating_sub(paths.len()))
             {
                 paths.extend(found);
             }
         }
-        let n = send_index_hits(&paths, tx, cancel);
+        let n = send_index_hits_filtered(&paths, Some(compiled), tag_map, max_results, tx, cancel);
         log::info!("search: \"{query}\" on every indexed drive: {n} hits in {:?}", t_index.elapsed());
         return Some(Ok(n));
     }
     // (Windows Search gave up on: the walk keeps saying so)
     let mut windows_silent = false;
-    if let Some(paths) = rf_win::indexer::search(&own, root, include_hidden, max_results) {
+    if !idx_pattern.is_empty()
+        && let Some(paths) = rf_win::indexer::search(&idx_pattern, root, include_hidden, index_cap)
+    {
         let looked_up = t_index.elapsed();
-        found = send_index_hits(&paths, tx, cancel);
+        found = send_index_hits_filtered(&paths, Some(compiled), tag_map, max_results, tx, cancel);
         log::info!("search: the index answered \"{query}\" in {} with {} hits ({looked_up:?} to find, {:?} with details)", root.display(), found, t_index.elapsed());
         seen = Some(paths.iter().map(|p| p.to_string_lossy().to_lowercase()).collect());
     }
-    // 2. Windows Search (names + contents + AQS) where the folder is indexed: with
-    //    our index, only what it adds (matches inside files)
-    // (both asked of Windows' search service, which can hang where it is broken or switched off: issue 67, "it just
-    // says loading": each answer is waited for only so long, then the disk is walked as where nothing is indexed)
-    let indexed = use_index && !glob && {
+    // 2. Windows Search (names + contents + AQS) where the folder is indexed
+    let aqs = compiled.to_aqs();
+    let indexed = use_index && !glob && aqs.is_some() && {
         let r = root.to_path_buf();
         within(Duration::from_secs(3), move || rf_win::wsearch::is_indexed(&r)).unwrap_or_else(|| {
             log::warn!("search: Windows Search did not say in 3 s whether {} is indexed; walking instead", root.display());
             false
         })
     };
-    if indexed {
+    if indexed && let Some(aqs_query) = aqs {
         let _ = tx.unbounded_send(Msg::Stage(SearchStage::Windows));
         let tx2 = tx.clone();
         let seen2 = seen.clone();
-        let (root2, query2, cancel2) = (root.to_path_buf(), query.to_string(), cancel.clone());
-        // its own stop, so that a search that gives nothing for long can be left
+        let c2 = compiled.clone();
+        let tag_map2 = tag_map.cloned().map(Arc::new);
+        let (root2, cancel2) = (root.to_path_buf(), cancel.clone());
         let given_up = Arc::new(AtomicBool::new(false));
         let given_up2 = given_up.clone();
         let delivered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -20083,7 +20132,7 @@ fn search_under(
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let _ = std::thread::Builder::new().name("rf-wsearch".into()).spawn(move || {
             let stop = || cancel2.load(Ordering::Relaxed) || given_up2.load(Ordering::Relaxed);
-            let r = rf_win::wsearch::search(&root2, &query2, max_results, &stop, &mut |hits| {
+            let r = rf_win::wsearch::search(&root2, &aqs_query, max_results, &stop, &mut |hits| {
                 delivered2.fetch_add(hits.len().max(1), Ordering::Relaxed);
                 let mut es = Vec::with_capacity(hits.len());
                 let mut ps = Vec::with_capacity(hits.len());
@@ -20094,11 +20143,26 @@ fn search_under(
                     if seen2.as_ref().is_some_and(|s| s.contains(&h.path.to_string_lossy().to_lowercase())) {
                         continue;
                     }
+                    let tags_ok = || match tag_map2.as_deref() {
+                        Some(tm) => {
+                            let norm = rf_core::navtree::norm(&h.path);
+                            let names: Vec<&str> = tm.get(&norm).map(|v| v.iter().map(String::as_str).collect()).unwrap_or_default();
+                            c2.matches_tag_names(&names)
+                        }
+                        None => true,
+                    };
+                    if !c2.matches_meta(h.entry.size, h.entry.modified_ms, h.entry.created_ms, h.entry.is_dir())
+                        || (c2.needs_tags() && !tags_ok())
+                    {
+                        continue;
+                    }
                     let parent: Arc<std::path::Path> = h.path.parent().unwrap_or(&h.path).into();
                     ps.push(parent);
                     es.push(h.entry);
                 }
-                let _ = tx2.unbounded_send(Msg::Hits(es, ps));
+                if !es.is_empty() {
+                    let _ = tx2.unbounded_send(Msg::Hits(es, ps));
+                }
             });
             let _ = done_tx.send(r.map(|n| n as usize).map_err(|e| format!("{e:#}")));
         });
@@ -20132,22 +20196,42 @@ fn search_under(
     if seen.is_some() {
         return Some(Ok(found));
     }
-    // 3. walking the disk
+    // 3. walking the disk — evaluate metadata, entry-kind and regex straight on WIN32_FIND_DATAW
     if !windows_silent {
         let _ = tx.unbounded_send(Msg::Stage(SearchStage::Walk));
     }
-    let q = rf_win::search::SearchQuery { root: root.to_path_buf(), pattern: own, include_hidden, max_results };
+    let q = rf_win::search::SearchQuery { root: root.to_path_buf(), pattern: idx_pattern, include_hidden, max_results };
+    let extra_needed = compiled.needs_metadata() || compiled.has_regex() || compiled.query.entry != rf_core::query::EntryFilter::Any;
+    let extra_fn = |name: &str, size: u64, mod_ms: i64, cre_ms: i64, is_dir: bool| {
+        compiled.matches_name(name, is_dir) && compiled.matches_meta(size, mod_ms, cre_ms, is_dir)
+    };
     let tx2 = tx.clone();
-    let r = rf_win::search::search(&q, &|| cancel.load(Ordering::Relaxed), &mut |hits| {
-        let mut es = Vec::with_capacity(hits.len());
-        let mut ps = Vec::with_capacity(hits.len());
-        for h in hits {
-            let parent: Arc<std::path::Path> = h.path.parent().unwrap_or(&h.path).into();
-            ps.push(parent);
-            es.push(h.entry);
-        }
-        let _ = tx2.unbounded_send(Msg::Hits(es, ps));
-    });
+    let r = rf_win::search::search_filtered(
+        &q,
+        extra_needed.then_some(&extra_fn as rf_win::search::EntryFilterFn<'_>),
+        &|| cancel.load(Ordering::Relaxed),
+        &mut |hits| {
+            let mut es = Vec::with_capacity(hits.len());
+            let mut ps = Vec::with_capacity(hits.len());
+            for h in hits {
+                if compiled.needs_tags()
+                    && let Some(tm) = tag_map
+                {
+                    let norm = rf_core::navtree::norm(&h.path);
+                    let names: Vec<&str> = tm.get(&norm).map(|v| v.iter().map(String::as_str).collect()).unwrap_or_default();
+                    if !compiled.matches_tag_names(&names) {
+                        continue;
+                    }
+                }
+                let parent: Arc<std::path::Path> = h.path.parent().unwrap_or(&h.path).into();
+                ps.push(parent);
+                es.push(h.entry);
+            }
+            if !es.is_empty() {
+                let _ = tx2.unbounded_send(Msg::Hits(es, ps));
+            }
+        },
+    );
     Some(r.map(|s| s.hits as usize).map_err(|e| e.to_string()))
 }
 

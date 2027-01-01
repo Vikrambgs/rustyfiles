@@ -125,8 +125,13 @@ fn is_cloud_tag(tag: u32) -> bool {
     tag & !SUBTYPE_BITS == IO_REPARSE_TAG_CLOUD
 }
 
+/// Extra filter evaluated directly from `WIN32_FIND_DATAW` before counting toward `max_results`
+/// or allocating an `Entry`: `(name, size, modified_ms, created_ms, is_dir) -> keep`.
+pub type EntryFilterFn<'a> = &'a (dyn Fn(&str, u64, i64, i64, bool) -> bool + Sync);
+
 struct Shared<'a> {
     matcher: &'a Matcher,
+    extra: Option<EntryFilterFn<'a>>,
     include_hidden: bool,
     max: usize,
     stop: &'a AtomicBool,
@@ -174,6 +179,17 @@ fn walk<'s>(sc: &rayon::Scope<'s>, sh: &'s Shared<'s>, dir: PathBuf) {
             subdirs.push(dir.join(name));
         }
         if sh.matcher.is_match(name) {
+            if let Some(extra) = sh.extra {
+                let is_dir = raw_attrs & attrs::DIRECTORY != 0;
+                let size = if is_dir { 0 } else { ((d.nFileSizeHigh as u64) << 32) | (d.nFileSizeLow as u64) };
+                let ft = |t: &windows::Win32::Foundation::FILETIME| {
+                    let v = ((t.dwHighDateTime as u64) << 32) | (t.dwLowDateTime as u64);
+                    if v == 0 { 0 } else { rf_core::format::filetime_to_unix_ms(v) }
+                };
+                if !extra(name, size, ft(&d.ftLastWriteTime), ft(&d.ftCreationTime), is_dir) {
+                    return ControlFlow::Continue(());
+                }
+            }
             if sh.reserved.fetch_add(1, Ordering::Relaxed) >= sh.max {
                 sh.stop.store(true, Ordering::Relaxed);
                 return ControlFlow::Break(());
@@ -211,6 +227,17 @@ fn walk<'s>(sc: &rayon::Scope<'s>, sh: &'s Shared<'s>, dir: PathBuf) {
 /// are listed but never followed.
 pub fn search(
     q: &SearchQuery,
+    cancelled: &dyn Fn() -> bool,
+    on_batch: &mut dyn FnMut(Vec<SearchHit>),
+) -> anyhow::Result<SearchStats> {
+    search_filtered(q, None, cancelled, on_batch)
+}
+
+/// Like [`search`], with an optional filter evaluated on raw `WIN32_FIND_DATAW` fields before an
+/// entry is built or counted against `max_results`.
+pub fn search_filtered(
+    q: &SearchQuery,
+    extra: Option<EntryFilterFn<'_>>,
     cancelled: &dyn Fn() -> bool,
     on_batch: &mut dyn FnMut(Vec<SearchHit>),
 ) -> anyhow::Result<SearchStats> {
@@ -253,6 +280,7 @@ pub fn search(
             if max > 0 {
                 let shared = Shared {
                     matcher: &matcher,
+                    extra,
                     include_hidden: q.include_hidden,
                     max,
                     stop: &stop,
@@ -529,5 +557,25 @@ mod tests {
         for tag in [0xA000_0003, 0xA000_000C, 0x8000_0013, 0] {
             assert!(!is_cloud_tag(tag), "{tag:#x}");
         }
+    }
+
+    #[test]
+    fn metadata_filter_rejects_non_matching_files_before_max_results() {
+        let root = std::env::temp_dir().join(format!("rf-search-meta-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        for i in 0..10 {
+            std::fs::write(root.join(format!("small_{i}.dat")), vec![b'a'; 10]).unwrap();
+        }
+        std::fs::write(root.join("big_one.dat"), vec![b'b'; 500]).unwrap();
+
+        let q = SearchQuery { root: root.clone(), pattern: "*.dat".into(), include_hidden: false, max_results: 1 };
+        let only_big = |_: &str, size: u64, _: i64, _: i64, is_dir: bool| !is_dir && size >= 400;
+        let mut names = Vec::new();
+        let st = search_filtered(&q, Some(&only_big), &|| false, &mut |b| names.extend(b.into_iter().map(|h| h.entry.name.to_string()))).unwrap();
+        assert_eq!(names, vec!["big_one.dat"]);
+        assert_eq!(st.hits, 1);
+        assert!(!st.truncated);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

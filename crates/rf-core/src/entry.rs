@@ -180,6 +180,8 @@ pub struct Filter {
     /// Open/Save dialog picking a folder: files are hidden.
     pub folders_only: bool,
     pub picks: Picks,
+    /// Optional compiled unified query evaluated in the same single pass as visibility checks.
+    pub compiled: Option<crate::query::CompiledFilter>,
 }
 
 impl Filter {
@@ -187,7 +189,7 @@ impl Filter {
     /// from several threads): unlike [`accepts`](Self::accepts) it neither borrows a per-thread
     /// cache nor compares the query text for every name.
     pub fn prepare(&self) -> PreparedFilter<'_> {
-        let query = (!self.query.is_empty()).then(|| Query::new(&self.query));
+        let query = (self.compiled.is_none() && !self.query.is_empty()).then(|| Query::new(&self.query));
         let patterns = folded_patterns(&self.patterns).collect();
         PreparedFilter { filter: self, query, patterns }
     }
@@ -197,7 +199,7 @@ impl Filter {
     pub fn filter_indices(&self, entries: &[Entry], sorted: &[u32]) -> Vec<u32> {
         const SPREAD_FROM: usize = 20_000;
         let plan = self.prepare();
-        let expensive = !self.query.is_empty() || !self.patterns.is_empty() || !self.hide_names.is_empty();
+        let expensive = !self.query.is_empty() || !self.patterns.is_empty() || !self.hide_names.is_empty() || self.compiled.is_some();
         if expensive && sorted.len() >= SPREAD_FROM && rayon::current_num_threads() > 1 {
             use rayon::prelude::*;
             sorted.par_iter().copied().filter(|&i| plan.accepts(&entries[i as usize])).collect()
@@ -208,7 +210,10 @@ impl Filter {
 
     pub fn accepts(&self, e: &Entry) -> bool {
         self.keeps(e, || matches_patterns(&self.patterns, &e.name))
-            && (self.query.is_empty() || with_query(&self.query, |q| q.accepts(e)))
+            && match &self.compiled {
+                Some(cf) => cf.accepts(e),
+                None => self.query.is_empty() || with_query(&self.query, |q| q.accepts(e)),
+            }
     }
 
     fn keeps(&self, e: &Entry, matches_type: impl FnOnce() -> bool) -> bool {
@@ -240,7 +245,10 @@ pub struct PreparedFilter<'a> {
 impl PreparedFilter<'_> {
     pub fn accepts(&self, e: &Entry) -> bool {
         self.filter.keeps(e, || matches_folded(&self.patterns, &e.name))
-            && self.query.as_ref().is_none_or(|q| q.accepts(e))
+            && match &self.filter.compiled {
+                Some(cf) => cf.accepts(e),
+                None => self.query.as_ref().is_none_or(|q| q.accepts(e)),
+            }
     }
 }
 
@@ -323,7 +331,7 @@ fn folded_patterns(spec: &str) -> impl Iterator<Item = String> + '_ {
 }
 
 /// [`matches_patterns`] with the patterns folded beforehand.
-fn matches_folded(patterns: &[String], name: &str) -> bool {
+pub(crate) fn matches_folded(patterns: &[String], name: &str) -> bool {
     if patterns.iter().any(|p| p == "*" || p == "*.*") {
         return true;
     }
@@ -532,7 +540,7 @@ pub fn typeahead_row(names: &[impl AsRef<str>], typed: &str, from: usize) -> Opt
 ///
 /// The expression is matched against the shown name without case, like the rest of the filter
 /// (and Windows' own search box).
-fn regex_query(text: &str) -> Option<regex::Regex> {
+pub(crate) fn regex_query(text: &str) -> Option<regex::Regex> {
     let pattern = text.get(..3).filter(|p| p.eq_ignore_ascii_case("re:")).map(|_| text[3..].trim_start())?;
     if pattern.is_empty() {
         return None;

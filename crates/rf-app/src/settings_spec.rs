@@ -802,6 +802,7 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("index_let_in", Some(SearchFiles), Child),
     p("search_index", Some(SearchFiles), Top),
     p("search_as_you_type", Some(SearchFiles), Top),
+    p("search_as_you_type_everywhere", Some(SearchFiles), Top),
     p("search_max_results", Some(SearchFiles), State),
     p("search_history", Some(SearchFiles), State),
     // 1.9 input/shortcuts
@@ -1655,6 +1656,7 @@ pub(crate) const LABELS: &[(&str, &str, Shown)] = &[
     ("bookmarks_in_new_tab", "Yer imlerini yeni sekmede aç", Shown::Switch),
     ("sidebar_in_new_tab", "Kenar çubuğundakileri yeni sekmede aç", Shown::Switch),
     ("search_as_you_type", "Yazarken alt klasörlerde de ara", Shown::Switch),
+    ("search_as_you_type_everywhere", "Yazarken her yerde de ara", Shown::Switch),
     ("quick_search_win_key", "Windows tuşu HyperSearch'ü açsın", Shown::Switch),
     // (issue 6082: the rows that were drawn with no name here, so the Changed list only counted them. The fields of one row share its
     // title, and the list shows them as that one row)

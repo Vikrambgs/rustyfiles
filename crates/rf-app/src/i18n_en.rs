@@ -1840,6 +1840,13 @@ pub const EN: &[(&str, &str)] = &[
     ("Windows Arama dizini (dosya içerikleri, kind:, size:)", "Windows Search index (file contents, kind:, size:)"),
     ("Yazarken alt klasörlerde de ara", "Search subfolders while typing"),
     ("Arama kutusu Enter beklemeden açık klasörün tamamını arar; kapalıyken yalnızca görünen klasör süzülür", "The search box searches the whole open folder without waiting for Enter; off, it only filters the folder shown"),
+    ("Yazarken her yerde de ara", "Search everywhere while typing"),
+    ("Arama kapsamı Her yerde ara iken Enter beklemeden tüm konumlarda arar; kapalıyken aramak için Enter gerekir", "When scope is Search everywhere, searches every location without waiting for Enter; off, press Enter to search"),
+    ("Anlık arama (tüm kapsamlar)", "Live search (all scopes)"),
+    ("Anlık arama açık (ayarları geçersiz kılar)", "Live search on (overrides Settings)"),
+    ("Anlık arama açık (Ayarlar)", "Live search on (from Settings)"),
+    ("Anlık arama açık (Bu klasör)", "Live search on (This folder)"),
+    ("Anlık arama kapatıldı (bu oturum için)", "Live search paused (for this session)"),
     ("Dizinlenmiş klasörlerde dosya içerikleri de aranır ve kind:picture, size:>10MB gibi filtreler çalışır", "In indexed folders, file contents are searched too and filters like kind:picture or size:>10MB work"),
     ("Git deposu başlatılıyor:", "Initializing Git repository:"),
     ("Klonla", "Clone"),
@@ -4663,6 +4670,21 @@ pub const EN: &[(&str, &str)] = &[
     ("Çalıştırma iznini kaldır", "Remove executable"),
     ("Çalıştırma izni değiştirilemedi", "Could not change executable permission"),
     ("Açınca dosyayı sahibi ve onu okuyabilen herkes çalıştırabilir. Kapatınca çalıştırma izinleri kaldırılır.", "Turning it on lets the owner, and everyone who can read the file, run it. Turning it off removes the execute bits."),
+
+    // Unified Omnibar search and filter panel (search_filter_panel.rs)
+    ("Bu klasör", "This folder"),
+    ("Alt klasörler", "Subfolders"),
+    ("1 filtre", "1 filter"),
+    ("{count} filtre", "{count} filters"),
+    ("Arama ve filtreleri düzenle", "Edit search and filters"),
+    ("Paneli sabitle", "Pin panel"),
+    ("Alt klasörler için Enter", "Enter searches subfolders"),
+    ("Sözdizimi", "Syntax"),
+    ("Öğeler", "Items"),
+    ("Metin", "Text"),
+    ("Tablolar", "Spreadsheets"),
+    ("Bu klasörde ara; Ctrl+Enter alt klasörlere bakar", "Search this folder; Ctrl+Enter searches subfolders"),
+    ("Alt klasörlerde de aramak için Ctrl+Enter'a basın", "Press Ctrl+Enter to also search subfolders"),
 ];
 
 

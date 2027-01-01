@@ -53,9 +53,9 @@ mod sidebar_groups_view;
 // the projects' heading over the pins (setting `projects_on`)
 #[path = "projects_view.rs"]
 mod projects_view;
-// the "Filter by" strip's choices beside its name box
-#[path = "filter_strip.rs"]
-pub(crate) mod filter_strip;
+// unified Omnibar search and filter panel (replaces the third-row "Filter by" strip)
+#[path = "search_filter_panel.rs"]
+pub(crate) mod search_filter_panel;
 
 // Alt+F1 / Alt+F2: the list of drives for the left or the right pane
 #[path = "drive_picker.rs"]
@@ -1008,9 +1008,6 @@ fn session_text_width(
     text_width
 }
 
-/// How long after the last letter the search box starts on the subfolders.
-const LIVE_SEARCH_WAIT_MS: u64 = 350;
-
 pub struct Workspace {
     tabs: Vec<Tab>,
     /// Compact overlay (small, always-on-top window): the placement to restore on exit.
@@ -1048,11 +1045,22 @@ pub struct Workspace {
     dialogs_focus: FocusHandle,
     /// Location shown when inline address editing started, so any navigation away refreshes the bar.
     address_edit_loc: Option<Location>,
-    /// The Omnibar is in search mode (Ctrl+F / its search button) instead of showing the path.
+    /// The Omnibar is showing the classic inline search box (`Ctrl+F` / Search button).
     search_mode: bool,
-    /// The search runs over every indexed drive (issue 736) instead of the tab's folder: the
-    /// scope the Omnibar's globe button picks, taken up again from an active search's root.
-    search_everywhere: bool,
+    /// Active search scope (`CurrentFolder` by default; `Ctrl+Enter` switches to `Subfolders`).
+    search_scope: search_filter_panel::SearchScope,
+    /// The compact Filter popover is open (hidden by default; opened only by clicking the Filter button).
+    filter_panel_open: bool,
+    /// Last drawn window bounds of the front Omnibar's Filter button so clicking it toggles cleanly.
+    filter_btn_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
+    /// The compact scope selector popover beneath `omni-scope` is open.
+    scope_menu_open: bool,
+    /// Last drawn window bounds of the front Omnibar's scope button so the popover sits right under it and toggles cleanly.
+    scope_btn_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
+    /// Optional session override toggled by `omni-live` (`None` follows Settings; `Some(true/false)` forces on/off).
+    live_search_override: Option<bool>,
+    /// Relative date anchor (`dm:7d`, `dc:24h`) shared by the active query so results stay stable.
+    search_anchor_ms: Option<i64>,
     /// The wait after the last letter before the search box searches the subfolders; dropped (and so cancelled) by the next one.
     live_search: Option<Task<()>>,
     /// (dark, system appearance) last pushed to the window frame (see render).
@@ -1098,17 +1106,10 @@ pub struct Workspace {
     search: Entity<InputState>,
     /// The highlighted row of the previous-searches list under the empty search box (the searches,
     /// then the clear row last): the arrow keys move it and Enter takes it, as with the address
-    /// completions above. It was mouse-only, so the list could not be walked from the keyboard.
+    /// completions above.
     search_hist_sel: Option<usize>,
-    /// Files' "Filter by" strip under the command bar (name filter for this folder).
-    filter_bar: bool,
-    // Enter targets the arrow-selected result rather than the first result in this filter session.
+    /// Tracks whether arrow keys stepped into the file list during a `filter_arrow_navigation` session.
     filter_arrow_used: bool,
-    filter_input: Entity<InputState>,
-    /// The name box of the second pane's own strip (Settings → `dual_pane_own_toolbar`); `filter_input` is then the first pane's.
-    second_filter_input: Entity<InputState>,
-    /// The panes had a command bar and a filter strip each when the window was last drawn.
-    bars_in_panes: bool,
     /// The open project's name being typed in the sidebar.
     project_naming: Option<projects_view::ProjectNaming>,
     parent_backspace: ParentBackspace,
@@ -3609,9 +3610,7 @@ impl Workspace {
         })
         .detach();
         let address = cx.new(|cx| InputState::new(window, cx).placeholder(t!("Yol girin")));
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder(t!("Ada ya da *.pdf gibi bir kalıba göre arayın; Enter alt klasörlere de bakar")));
-        let filter_input = cx.new(|cx| InputState::new(window, cx).placeholder(t!("Dosya adı")));
-        let second_filter_input = cx.new(|cx| InputState::new(window, cx).placeholder(t!("Dosya adı")));
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder(t!("Bu klasörde ara; Ctrl+Enter alt klasörlere bakar")));
 
         let mut subs = Vec::new();
         // Intercept before GPUI dispatches BackspaceBack or the input's delete action.
@@ -3624,6 +3623,30 @@ impl Workspace {
             }
             if let Some(ws) = ws.upgrade() {
                 ws.update(cx, |this, cx| this.handle_parent_backspace(&ev.keystroke, window, cx));
+            }
+        }));
+        // Close the Omnibar's Filter popover on Escape even when the list or address bar owns focus.
+        let ws = cx.entity().downgrade();
+        subs.push(cx.intercept_keystrokes(move |ev, window, cx| {
+            if window.window_handle().window_id() != window_id
+                || ev.keystroke.key != "escape"
+                || ev.keystroke.modifiers.modified()
+                || ev.keystroke.modifiers.shift
+            {
+                return;
+            }
+            if let Some(ws) = ws.upgrade() {
+                ws.update(cx, |this, cx| {
+                    if this.scope_menu_open && !crate::fluent_menu::is_open(cx) && !this.dialog_keyboard.open {
+                        this.scope_menu_open = false;
+                        cx.stop_propagation();
+                        cx.notify();
+                    } else if this.filter_panel_open && !crate::fluent_menu::is_open(cx) && !this.dialog_keyboard.open {
+                        this.filter_panel_open = false;
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                });
             }
         }));
         // Settings → "tab_focus_cycle": the tab bar's keys. Its focus handle is tracked by no element (a click on the strip must not
@@ -3695,46 +3718,9 @@ impl Workspace {
             }
             _ => {}
         }));
-        let filter_typed = |slot: usize| move |this: &mut Self, input: &Entity<InputState>, ev: &InputEvent, window: &mut Window, cx: &mut Context<Self>| match ev {
-            InputEvent::Change | InputEvent::Composing => {
-                this.filter_arrow_used = false;
-                let q = input.read(cx).search_text().to_string();
-                if let Some(tab) = this.filter_pane(slot, cx) {
-                    // (the strip emptied because the tab's text is the search box's: that text stays)
-                    if !q.is_empty() || tab.read(cx).query_by_filter {
-                        tab.update(cx, |v, cx| v.set_filter_query(q, cx));
-                        // the filter's text replaces the search's: the box no longer shows it (the box is about the pane in front)
-                        if tab == *this.active_tab() && !this.search.read(cx).value().is_empty() {
-                            this.search.update(cx, |s, cx| s.set_value("", window, cx));
-                        }
-                    }
-                }
-            }
-            InputEvent::PressEnter { .. } => {
-                let arrow_used = std::mem::take(&mut this.filter_arrow_used);
-                if cx.global::<crate::settings::Settings>().filter_arrow_navigation {
-                    // A selection alone keeps the input focused for further editing.
-                    // Opening a file or folder ends the filter session, including the query.
-                    let Some(tab) = this.filter_pane(slot, cx) else { return };
-                    match tab.update(cx, |v, cx| v.accept_filter_result(arrow_used, cx)) {
-                        Some(true) if this.filter_open(slot, cx) => this.toggle_filter_of(slot, window, cx),
-                        // The first result is now the chosen one: a second Enter opens it, as after the arrows.
-                        Some(false) => this.filter_arrow_used = true,
-                        _ => {}
-                    }
-                } else {
-                    this.focus_active(window, cx);
-                }
-            }
-            InputEvent::Blur => this.filter_arrow_used = false,
-            _ => {}
-        };
-        subs.push(cx.subscribe_in(&filter_input, window, filter_typed(0)));
-        subs.push(cx.subscribe_in(&second_filter_input, window, filter_typed(1)));
         subs.push(cx.subscribe_in(&search, window, |this, input, ev: &InputEvent, window, cx| {
-            if let InputEvent::PressEnter { .. } = ev {
-                // Enter on a highlighted previous search runs it again; on the clear row under
-                // them it clears the list, as a click on either does.
+            if let InputEvent::PressEnter { secondary, .. } = *ev {
+                // Enter on a highlighted previous search runs it in Subfolders (or Everywhere if chosen).
                 if input.read(cx).value().trim().is_empty()
                     && let Some(i) = this.search_hist_sel.take()
                 {
@@ -3743,6 +3729,9 @@ impl Workspace {
                         Some(q) => {
                             let q = q.clone();
                             this.search.update(cx, |s, cx| s.set_value(q.clone(), window, cx));
+                            if this.search_scope == search_filter_panel::SearchScope::CurrentFolder {
+                                this.search_scope = search_filter_panel::SearchScope::Subfolders;
+                            }
                             this.run_search(q, window, cx);
                         }
                         None if i == history.len() && !history.is_empty() => {
@@ -3753,26 +3742,82 @@ impl Workspace {
                     }
                     return;
                 }
-                // Enter: search this folder and all subfolders.
                 let q = input.read(cx).value().trim().to_string();
-                this.run_search(q, window, cx);
+                let on_cloud = this.active_tab().read(cx).location().cloud_address().is_some();
+                // Ctrl+Enter explicitly promotes to nested subfolder search (unless already Everywhere).
+                if secondary && !on_cloud {
+                    if this.search_scope == search_filter_panel::SearchScope::CurrentFolder {
+                        this.search_scope = search_filter_panel::SearchScope::Subfolders;
+                    }
+                    if q.is_empty() {
+                        this.exit_search(window, cx);
+                    } else {
+                        this.run_search(q, window, cx);
+                    }
+                    return;
+                }
+                let arrow_used = std::mem::take(&mut this.filter_arrow_used);
+                if cx.global::<crate::settings::Settings>().filter_arrow_navigation
+                    && !matches!(this.active_tab().read(cx).location(), Location::Search { .. })
+                {
+                    let tab = this.active_tab().clone();
+                    match tab.update(cx, |v, cx| v.accept_filter_result(arrow_used, cx)) {
+                        Some(true) => {
+                            this.search_mode = false;
+                            this.filter_panel_open = false;
+                            this.scope_menu_open = false;
+                            this.focus_active(window, cx);
+                            return;
+                        }
+                        Some(false) => {
+                            this.filter_arrow_used = true;
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+                // Plain Enter keeps CurrentFolder in the open folder and collapses to the combined pill;
+                // when already in Subfolders or Everywhere scope, Enter re-runs that nested search.
+                if this.search_scope == search_filter_panel::SearchScope::CurrentFolder || on_cloud {
+                    this.search_mode = false;
+                    this.scope_menu_open = false;
+                    this.search_hist_sel = None;
+                    let anchor = this.anchor_for_query(&q);
+                    if let Some(tab) = this.tabs.get(this.active).map(|t| t.view().clone()) {
+                        tab.update(cx, |v, cx| {
+                            if let Location::Search { root, .. } = v.location().clone() {
+                                let from = v.places_searched(root, cx);
+                                v.navigate(from, cx);
+                            }
+                            v.set_unified_query(q, anchor, cx);
+                        });
+                    }
+                    this.focus_active(window, cx);
+                    cx.notify();
+                } else if q.is_empty() {
+                    this.exit_search(window, cx);
+                } else {
+                    this.run_search(q, window, cx);
+                }
                 return;
             }
             if ev.changes_search() {
-                // typing takes the list away, so its highlight goes with it
                 this.search_hist_sel = None;
-                let q = input.read(cx).search_text().to_string();
-                if let Some(tab) = this.tabs.get(this.active).map(|t| t.view().clone()) {
-                    // (the box emptied because the tab's text is the filter strip's: that text stays)
-                    if !q.is_empty() || !tab.read(cx).query_by_filter {
-                        tab.update(cx, |v, cx| v.set_query(q, cx));
+                this.filter_arrow_used = false;
+                if this.live_search_override != Some(false) {
+                    let q = input.read(cx).search_text().to_string();
+                    let anchor = this.anchor_for_query(&q);
+                    if let Some(tab) = this.tabs.get(this.active).map(|t| t.view().clone()) {
+                        tab.update(cx, |v, cx| v.set_unified_query(q, anchor, cx));
                     }
+                    this.schedule_live_search(cx);
                 }
-                this.schedule_live_search(cx);
             }
-            // clicking elsewhere: the Omnibar shows the path again (the query stays as a chip)
+            // Clicking elsewhere collapses the inline search box back to breadcrumb + combined pill
+            // (keep search_mode alive while the user is clicking inside the Filter popover or a menu).
             if let InputEvent::Blur = ev {
-                if this.search_mode && !crate::fluent_menu::is_open(cx) && !this.dialog_keyboard.open {
+                this.filter_arrow_used = false;
+                if this.search_mode && !this.filter_panel_open && !this.scope_menu_open && !crate::fluent_menu::is_open(cx) && !this.dialog_keyboard.open {
                     this.search_mode = false;
                     this.search_hist_sel = None;
                     cx.notify();
@@ -3942,7 +3987,13 @@ impl Workspace {
             dialogs_focus: cx.focus_handle(),
             address_edit_loc: None,
             search_mode: false,
-            search_everywhere: false,
+            search_scope: search_filter_panel::SearchScope::CurrentFolder,
+            filter_panel_open: false,
+            filter_btn_bounds: Default::default(),
+            scope_menu_open: false,
+            scope_btn_bounds: Default::default(),
+            live_search_override: None,
+            search_anchor_ms: None,
             live_search: None,
             frame_dark: None,
             applied_backdrop: None,
@@ -3966,11 +4017,7 @@ impl Workspace {
             _addr_task: None,
             search,
             search_hist_sel: None,
-            filter_bar: false,
             filter_arrow_used: false,
-            filter_input,
-            second_filter_input,
-            bars_in_panes: false,
             project_naming: None,
             parent_backspace: ParentBackspace::default(),
             sidebar_open: prefs.sidebar_open,
@@ -4493,23 +4540,10 @@ impl Workspace {
         }
     }
 
-    /// The tab's text goes back where it was typed: the filter strip (opened again if another tab closed it) or the search box.
+    /// Keeps the active tab's unified query text in sync with `self.search`.
     fn show_query_of_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (q, by_filter) = {
-            let v = self.active_tab().read(cx);
-            (v.filter.query.clone(), v.query_by_filter)
-        };
-        // (panes with a strip each show their own: it goes by what they are filtered by. The shared strip comes back too for a choice
-        // made in a pane's own one, before the setting went off: files would be missing with nothing to say why)
-        let own_strips = self.panes_have_toolbar(cx);
-        let tab = &self.tabs[self.active];
-        if !own_strips && std::iter::once(&tab.left).chain(&tab.right).any(|v| v.read(cx).has_choices()) {
-            self.filter_bar = true;
-        }
-        if by_filter && !q.is_empty() {
-            self.filter_bar |= !own_strips;
-            self.search.update(cx, |s, cx| s.set_value("", window, cx));
-        } else {
+        let q = self.active_tab().read(cx).search_text().unwrap_or_default().to_string();
+        if self.search.read(cx).value() != q {
             self.search.update(cx, |s, cx| s.set_value(q, window, cx));
         }
     }
@@ -4867,44 +4901,18 @@ impl Workspace {
                 }
             }
             FolderEvent::ClearFilter => {
-                emitter.update(cx, |v, cx| v.set_query(String::new(), cx));
-                // the search box keeps what was typed into it after a click took the keyboard away
-                this.search.update(cx, |s, cx| s.set_value("", window, cx));
-                let slot = this.filter_slot_of(emitter, cx);
-                if this.filter_open(slot, cx) {
-                    this.toggle_filter_of(slot, window, cx);
-                }
-                cx.notify();
+                this.exit_search(window, cx);
             }
-            FolderEvent::StartFilter(text) => {
-                // the first letter opens the bar with it; the next ones are typed into the bar, which has the focus now
-                let q = format!("{}{text}", emitter.read(cx).filter.query);
-                let slot = this.filter_slot_of(emitter, cx);
-                if this.panes_have_toolbar(cx) {
-                    emitter.update(cx, |v, _| v.filter_row = true);
+            FolderEvent::StartFilter(text) | FolderEvent::StartSearch(text) => {
+                let cur = if this.search_mode {
+                    this.search.read(cx).value().to_string()
                 } else {
-                    this.filter_bar = true;
-                }
-                this.filter_arrow_used = false;
-                this.filter_box(slot).clone().update(cx, |s, cx| {
-                    s.set_value(q.clone(), window, cx);
-                    s.focus(window, cx);
-                });
-                emitter.update(cx, |v, cx| v.set_filter_query(q, cx));
-                cx.notify();
-            }
-            FolderEvent::StartSearch(text) => {
-                // the first letter opens the search box with it; the next ones are typed into the box, which has the focus now (live
-                // filter of this folder; Enter searches the subfolders too)
-                let q = if this.search_mode { format!("{}{text}", this.search.read(cx).value()) } else { text.clone() };
+                    emitter.read(cx).active_query_text().to_string()
+                };
+                let q = format!("{cur}{text}");
                 this.enter_search(window, cx);
-                this.search.update(cx, |s, cx| {
-                    s.set_value(q.clone(), window, cx);
-                    s.focus(window, cx);
-                });
-                emitter.update(cx, |v, cx| v.set_query(q, cx));
-                this.schedule_live_search(cx);
-                cx.notify();
+                this.apply_unified_query_text(q, window, cx);
+                this.search.update(cx, |s, cx| s.focus(window, cx));
             }
             FolderEvent::NeedPassword(archive, wrong) => {
                 let view = emitter.downgrade();
@@ -5211,10 +5219,6 @@ impl Workspace {
             self.tabs[ix].left.update(cx, |v, _| v.dual = true);
             self.tabs[ix].right = Some(view);
             self.tabs[ix].right_active = true;
-            // (the open filter strip stays with the pane it was over)
-            if self.panes_have_toolbar(cx) && std::mem::take(&mut self.filter_bar) {
-                self.tabs[ix].left.update(cx, |v, _| v.filter_row = true);
-            }
         }
         self.focus_active(window, cx);
         cx.notify();
@@ -5337,6 +5341,8 @@ impl Workspace {
             // (the address or the search typed in the other pane's own bar ends there, it does not move to this one's)
             if own_address {
                 self.search_mode = false;
+                self.filter_panel_open = false;
+                self.scope_menu_open = false;
                 self.search_hist_sel = None;
                 self.finish_address_edit();
             }
@@ -6554,14 +6560,10 @@ impl Workspace {
         // Check the input before the delete action can change its value. Only the filter
         // and the focused file list may navigate; rename, address and search keep their keys.
         let recording = crate::keymap_editor::capturing(cx).is_some();
-        let slot = self.filter_slot(cx);
-        let filter_box = self.filter_box(slot).read(cx);
-        let filter_empty_if_focused = (self.filter_open(slot, cx) && filter_box.focus_handle(cx).is_focused(window))
-            .then(|| filter_box.value().is_empty());
         let empty_target = self.tabs.get(self.active).is_some_and(|tab| {
             let view = tab.view().read(cx);
-            parent_backspace_target(view.location(), recording, filter_empty_if_focused,
-                view.focus.is_focused(window), view.renaming.is_some(), view.filter.query.is_empty())
+            parent_backspace_target(view.location(), recording, None,
+                view.focus.is_focused(window), view.renaming.is_some(), !view.has_active_query())
         });
         match self.parent_backspace.press(key, enabled, empty_target) {
             BackspaceDecision::Pass => {}
@@ -6795,147 +6797,134 @@ impl Workspace {
         cx.notify();
     }
 
-    /// The filter strip of the pane in front: with a command bar on each pane (Settings → `dual_pane_own_toolbar`) each has a strip of
-    /// its own under it, 0 the first pane's and 1 the second's; the one shared strip is 0.
+    /// The filter slot of the pane in front.
     fn filter_slot(&self, cx: &App) -> usize {
         usize::from(self.panes_have_toolbar(cx) && self.tabs[self.active].right_active)
     }
 
-    /// The strip that filters `view`.
-    fn filter_slot_of(&self, view: &Entity<FolderView>, cx: &App) -> usize {
-        usize::from(self.panes_have_toolbar(cx) && self.tabs[self.active].right.as_ref() == Some(view))
-    }
-
-    /// The pane a strip filters. None for the second strip while there is only the shared one.
-    fn filter_pane(&self, slot: usize, cx: &App) -> Option<Entity<FolderView>> {
-        let tab = self.tabs.get(self.active)?;
-        match (self.panes_have_toolbar(cx), slot) {
-            (false, 0) => Some(tab.view().clone()),
-            (false, _) => None,
-            (true, 0) => Some(tab.left.clone()),
-            (true, _) => tab.right.clone(),
-        }
-    }
-
-    fn filter_box(&self, slot: usize) -> &Entity<InputState> {
-        if slot == 0 { &self.filter_input } else { &self.second_filter_input }
-    }
-
-    fn filter_open(&self, slot: usize, cx: &App) -> bool {
-        if self.panes_have_toolbar(cx) {
-            self.filter_pane(slot, cx).is_some_and(|v| v.read(cx).filter_row_shown())
+    fn anchor_for_query(&mut self, raw: &str) -> i64 {
+        let q = search_filter_panel::parse_query(raw);
+        if q.modified.is_some() || q.created.is_some() {
+            *self.search_anchor_ms.get_or_insert_with(|| chrono::Utc::now().timestamp_millis())
         } else {
-            self.filter_bar
+            self.search_anchor_ms = None;
+            chrono::Utc::now().timestamp_millis()
         }
     }
 
-    /// Opens or closes strip `slot`. A pane's own strip leaves the other pane's filter alone.
-    fn toggle_filter_of(&mut self, slot: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.panes_have_toolbar(cx) {
-            self.toggle_filter_bar(window, cx);
-            return;
+    pub(crate) fn apply_unified_query_text(&mut self, raw: String, window: &mut Window, cx: &mut Context<Self>) {
+        let anchor = self.anchor_for_query(&raw);
+        if self.search.read(cx).value() != raw {
+            self.search.update(cx, |s, cx| s.set_value(raw.clone(), window, cx));
         }
-        let Some(pane) = self.filter_pane(slot, cx) else { return };
-        self.filter_arrow_used = false;
-        let input = self.filter_box(slot).clone();
-        if pane.read(cx).filter_row_shown() {
-            input.update(cx, |s, cx| s.set_value("", window, cx));
-            pane.update(cx, |v, cx| v.close_filter_row(cx));
-            self.focus_active(window, cx);
-        } else {
-            pane.update(cx, |v, _| v.filter_row = true);
-            input.update(cx, |s, cx| s.focus(window, cx));
+        if let Some(tab) = self.tabs.get(self.active).map(|t| t.view().clone()) {
+            let loc = tab.read(cx).location().clone();
+            if let Location::Search { root, .. } = loc {
+                // Keep Location::Search.query, the pill, the popover chips, and nested results in sync.
+                if raw.trim().is_empty() {
+                    self.search_scope = search_filter_panel::SearchScope::CurrentFolder;
+                    self.search_anchor_ms = None;
+                    tab.update(cx, |v, cx| {
+                        let from = v.places_searched(root, cx);
+                        v.navigate(from, cx);
+                    });
+                } else {
+                    tab.update(cx, |v, cx| {
+                        v.query_anchor_ms = Some(anchor);
+                        v.live_search(root, raw, cx);
+                    });
+                }
+                cx.notify();
+                return;
+            }
+            tab.update(cx, |v, cx| v.set_unified_query(raw, anchor, cx));
+        }
+        self.schedule_live_search(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn set_search_scope(&mut self, scope: search_filter_panel::SearchScope, window: &mut Window, cx: &mut Context<Self>) {
+        let on_cloud = self.active_tab().read(cx).location().cloud_address().is_some();
+        let scope = if on_cloud { search_filter_panel::SearchScope::CurrentFolder } else { scope };
+        self.search_scope = scope;
+        if self.picker().is_some() {
+            let everywhere = scope == search_filter_panel::SearchScope::Everywhere;
+            crate::settings::update(cx, |s| s.picker_search_everywhere = everywhere);
+        }
+        let q = self.search.read(cx).value().trim().to_string();
+        if let Some(tab) = self.tabs.get(self.active).map(|t| t.view().clone()) {
+            match scope {
+                search_filter_panel::SearchScope::CurrentFolder => {
+                    let anchor = self.anchor_for_query(&q);
+                    tab.update(cx, |v, cx| {
+                        if let Location::Search { root, .. } = v.location().clone() {
+                            let from = v.places_searched(root, cx);
+                            v.navigate(from, cx);
+                        }
+                        v.set_unified_query(q, anchor, cx);
+                    });
+                }
+                search_filter_panel::SearchScope::Subfolders | search_filter_panel::SearchScope::Everywhere if !q.is_empty() => {
+                    let root = if scope == search_filter_panel::SearchScope::Everywhere {
+                        PathBuf::new()
+                    } else {
+                        match tab.read(cx).location() {
+                            Location::Search { root, .. } | Location::Library { file: root, .. } => root.clone(),
+                            l => l.path().map(Path::to_path_buf).unwrap_or_default(),
+                        }
+                    };
+                    let anchor = self.anchor_for_query(&q);
+                    tab.update(cx, |v, cx| {
+                        v.query_anchor_ms = Some(anchor);
+                        v.live_search(root, q, cx);
+                    });
+                }
+                _ => {}
+            }
+        }
+        if self.search_mode {
+            self.search.update(cx, |s, cx| s.focus(window, cx));
         }
         cx.notify();
     }
 
-    /// The "Filter by" strip: typing filters this folder by name; closing clears the filter.
-    fn toggle_filter_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.panes_have_toolbar(cx) {
-            self.toggle_filter_of(self.filter_slot(cx), window, cx);
-            return;
-        }
-        self.filter_bar = !self.filter_bar;
-        self.filter_arrow_used = false;
-        if self.filter_bar {
-            self.filter_input.update(cx, |s, cx| s.focus(window, cx));
-        } else {
-            self.filter_input.update(cx, |s, cx| s.set_value("", window, cx));
-            // (the search box's text is not the strip's to clear)
-            self.bars_pane(cx).update(cx, |v, cx| {
-                if v.query_by_filter {
-                    v.set_query(String::new(), cx)
+    pub(crate) fn clear_search_and_filters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search_scope = search_filter_panel::SearchScope::CurrentFolder;
+        self.scope_menu_open = false;
+        self.search_anchor_ms = None;
+        self.search_hist_sel = None;
+        self.live_search = None;
+        self.search.update(cx, |s, cx| s.set_value("", window, cx));
+        if let Some(tab) = self.tabs.get(self.active).map(|t| t.view().clone()) {
+            tab.update(cx, |v, cx| {
+                v.set_unified_query(String::new(), chrono::Utc::now().timestamp_millis(), cx);
+                if let Location::Search { root, .. } = v.location().clone() {
+                    let from = v.places_searched(root, cx);
+                    v.navigate(from, cx);
                 }
             });
-            self.clear_choices(cx);
-            self.focus_active(window, cx);
         }
         cx.notify();
     }
 
-    /// `pane`: the pane whose own strip this is (true: the second one); `None` for the one strip both panes share.
-    fn render_filter_bar(&mut self, pane: Option<bool>, p: &Palette, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let slot = usize::from(pane == Some(true));
-        if !self.filter_open(slot, cx) {
-            return None;
+    pub(crate) fn toggle_filter_popover(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.filter_panel_open = !self.filter_panel_open;
+        if self.filter_panel_open {
+            self.scope_menu_open = false;
+            // Keep self.search synced with the active tab so chip toggles write into the current query.
+            self.show_query_of_tab(window, cx);
+            self.finish_address_edit();
+            self.clear_suggestions();
         }
-        self.apply_choices(pane, cx);
-        let choices = self.render_choices(pane, p, cx);
-        // (a narrow pane's strip keeps to the name box and the choices, which go to a second line)
-        let named = pane.is_none_or(|right| self.pane_rooms[usize::from(right)].get() >= 760.);
-        let input = self.filter_box(slot).clone();
-        // follow the folder: entering another folder clears its filter
-        // (not the search box's text: that one stays in the box)
-        let q = {
-            let bars = self.command_pane(pane, cx);
-            let v = bars.read(cx);
-            if v.query_by_filter { v.filter.query.clone() } else { String::new() }
-        };
-        if input.read(cx).value().as_ref() != q.as_str() {
-            self.filter_arrow_used = false;
-            input.update(cx, |s, cx| s.set_value(q, window, cx));
-        }
-        Some(
-            h_flex()
-                .id(("filter-strip", slot))
-                .when(pane.is_none(), |d| d.capture_any_mouse_down(cx.listener(Self::bars_pressed)))
-                .when(pane.is_some(), |d| d.flex_none().w_full().flex_wrap())
-                .px_4()
-                .py_2()
-                .gap_3()
-                .items_center()
-                .border_b_1()
-                .border_color(p.divider)
-                .when(named, |d| {
-                    d.child(Icon::new(L::Folder).size(icon::MD).text_color(crate::theme::kind_color(crate::icons::Category::Folder, true)))
-                        .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(t!("Şunlara göre filtrele")))
-                })
-                .child(
-                    div()
-                        .w(px(200.))
-                        // Only the opt-in typing mode takes vertical arrows from the filter input.
-                        .capture_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
-                            let k = &ev.keystroke;
-                            if cx.global::<crate::settings::Settings>().filter_arrow_navigation
-                                && !k.modifiers.modified() && !k.modifiers.shift && matches!(k.key.as_str(), "up" | "down") {
-                                cx.stop_propagation();
-                                let Some(tab) = this.filter_pane(slot, cx) else { return };
-                                this.filter_arrow_used = tab.update(cx, |v, cx| v.step_filter_selection(k.key == "down", cx));
-                            }
-                        }))
-                        .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
-                            if ev.keystroke.key == "escape" {
-                                this.toggle_filter_of(slot, window, cx);
-                                cx.stop_propagation();
-                            }
-                        }))
-                        // (right-to-left text: the selection is drawn where its letters are, as in the rename boxes, issue 2015)
-                        .child(crate::text_menu::input(&input).form(p.hover)
-                            .h(rf_ui::tokens::input::TOOLBAR_HEIGHT).clear_button(t!("Temizle"))),
-                )
-                .child(choices)
-                .into_any_element(),
-        )
+        cx.notify();
+    }
+
+    fn filter_open(&self, _slot: usize, cx: &App) -> bool {
+        self.filter_panel_open || self.active_tab().read(cx).has_choices()
+    }
+
+    fn toggle_filter_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_filter_popover(window, cx);
     }
 
     fn navigate(&mut self, loc: Location, window: &mut Window, cx: &mut Context<Self>) {
@@ -7531,7 +7520,6 @@ impl Workspace {
             "up" => false,
             _ => return,
         };
-        // a modified arrow is the input's (or a shortcut's), not the list's
         if ev.keystroke.modifiers.modified() || ev.keystroke.modifiers.shift {
             return;
         }
@@ -7544,59 +7532,7 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Settings -> "Search subfolders while typing": once the typing pauses, the search box searches the folder and everything in
-    /// it, without Enter. Not on pages that are no folder, and not remembered in the list of searches (Enter does that).
-    fn schedule_live_search(&mut self, cx: &mut Context<Self>) {
-        self.live_search = None;
-        if !cx.global::<crate::settings::Settings>().search_as_you_type {
-            return;
-        }
-        let tab = self.active_tab().clone();
-        self.live_search = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(std::time::Duration::from_millis(LIVE_SEARCH_WAIT_MS)).await;
-            let _ = this.update(cx, |this, cx| {
-                // (another tab came to the front during the wait: its box holds that tab's text, not the one typed here)
-                if !this.search_mode || this.active_tab().entity_id() != tab.entity_id() {
-                    return;
-                }
-                let q = this.search.read(cx).search_text().trim().to_string();
-                // (one letter would walk the whole folder for almost every name in it)
-                if q.chars().count() == 1 {
-                    return;
-                }
-                let folder = match tab.read(cx).location() {
-                    Location::Path(path) | Location::Search { root: path, .. } | Location::Library { file: path, .. } => path.clone(),
-                    _ => return,
-                };
-                let root = if this.search_everywhere { PathBuf::new() } else { folder };
-                tab.update(cx, |v, cx| v.live_search(root, q, cx));
-            });
-        }));
-    }
-
-    /// Searches the active tab's folder and its subfolders for `q`, and remembers the search.
-    fn run_search(&mut self, q: String, window: &mut Window, cx: &mut Context<Self>) {
-        // (a page that is no folder, Home: every indexed drive, the empty root; it searched nothing at all before, issue 377)
-        // the globe button (or an everywhere-search being edited) widens the scope to every indexed drive, issue 736
-        let root = if self.search_everywhere {
-            PathBuf::new()
-        } else {
-            match self.active_tab().read(cx).location() {
-                // (a library: its folders are searched. It searched every indexed drive, Discord 2026-12-27)
-                Location::Search { root, .. } | Location::Library { file: root, .. } => root.clone(),
-                l => l.path().map(Path::to_path_buf).unwrap_or_default(),
-            }
-        };
-        if q.is_empty() {
-            return;
-        }
-        self.live_search = None;
-        crate::settings::update(cx, |s| remember_search(&mut s.search_history, &q));
-        self.active_tab().clone().update(cx, |v, cx| v.navigate(Location::Search { root, query: q }, cx));
-        self.focus_active(window, cx);
-    }
-
-    /// Under the empty search box: the searches run before (a click, or the arrows and Enter, run one again).
+    /// Slim recent-searches dropdown shown directly under the active inline search box when empty.
     fn render_search_history(&self, p: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !self.search_mode || !self.search.read(cx).value().trim().is_empty() {
             return None;
@@ -7606,8 +7542,14 @@ impl Workspace {
             return None;
         }
         let clear_sel = self.search_hist_sel == Some(history.len());
-        let mut list = rf_ui::tokens::raised(v_flex()).absolute().top(px(38.)).left_0().right_0().py_1().bg(p.card_bg).border_color(p.border)
-            // (a press on a row is not one on the pane under the list, which would come to the front and be searched instead)
+        let mut list = rf_ui::tokens::raised(v_flex())
+            .absolute()
+            .top(px(38.))
+            .left_0()
+            .right_0()
+            .py_1()
+            .bg(p.card_bg)
+            .border_color(p.border)
             .occlude();
         let row = |id: ElementId| h_flex().id(id).mx_1().px_2().h(px(28.)).gap_2().items_center().rounded(theme::RADIUS_SM).text_sm().hover(|s| s.bg(p.hover)).cursor_pointer();
         for (i, q) in history.into_iter().enumerate() {
@@ -7645,6 +7587,105 @@ impl Workspace {
                 ),
         );
         Some(deferred(list).with_priority(2).into_any_element())
+    }
+
+    /// Searches subfolders or everywhere after a typing pause when enabled in Settings or overridden by `omni-live`.
+    /// Current folder always filters synchronously in memory.
+    fn schedule_live_search(&mut self, cx: &mut Context<Self>) {
+        self.live_search = None;
+        let tab = self.active_tab().clone();
+        let prefs = cx.global::<crate::settings::Settings>();
+        let q = self.search.read(cx).search_text().trim().to_string();
+        let in_search_view = matches!(tab.read(cx).location(), Location::Search { .. });
+        let delay = if q.is_empty() && in_search_view {
+            (self.search_scope != search_filter_panel::SearchScope::CurrentFolder
+                && search_filter_panel::live_search_enabled(
+                    self.search_scope,
+                    self.live_search_override,
+                    prefs.search_as_you_type,
+                    prefs.search_as_you_type_everywhere,
+                ))
+            .then_some(search_filter_panel::LIVE_SEARCH_SUBFOLDERS_MS)
+        } else {
+            let has_macro = search_filter_panel::parse_query(&q).active_filter_count() > 0;
+            search_filter_panel::live_search_delay_ms(
+                self.search_scope,
+                self.live_search_override,
+                prefs.search_as_you_type,
+                prefs.search_as_you_type_everywhere,
+                q.chars().count(),
+                has_macro,
+            )
+        };
+        let Some(wait_ms) = delay else {
+            return;
+        };
+        self.live_search = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(std::time::Duration::from_millis(wait_ms)).await;
+            let _ = this.update(cx, |this, cx| {
+                if !this.search_mode || this.active_tab().entity_id() != tab.entity_id() {
+                    return;
+                }
+                let q = this.search.read(cx).search_text().trim().to_string();
+                let folder = match tab.read(cx).location() {
+                    Location::Path(path) | Location::Search { root: path, .. } | Location::Library { file: path, .. } => path.clone(),
+                    _ => return,
+                };
+                if q.is_empty() {
+                    if matches!(tab.read(cx).location(), Location::Search { .. }) {
+                        tab.update(cx, |v, cx| v.live_search(folder, q, cx));
+                    }
+                    return;
+                }
+                let has_macro = search_filter_panel::parse_query(&q).active_filter_count() > 0;
+                let prefs = cx.global::<crate::settings::Settings>();
+                if search_filter_panel::live_search_delay_ms(
+                    this.search_scope,
+                    this.live_search_override,
+                    prefs.search_as_you_type,
+                    prefs.search_as_you_type_everywhere,
+                    q.chars().count(),
+                    has_macro,
+                )
+                .is_none()
+                {
+                    return;
+                }
+                let root = if this.search_scope == search_filter_panel::SearchScope::Everywhere { PathBuf::new() } else { folder };
+                let anchor = this.anchor_for_query(&q);
+                tab.update(cx, |v, cx| {
+                    v.query_anchor_ms = Some(anchor);
+                    v.live_search(root, q, cx);
+                });
+            });
+        }));
+    }
+
+    /// Searches the active tab's folder and its subfolders (or everywhere) for `q`, remembers it, and collapses to the combined pill.
+    fn run_search(&mut self, q: String, window: &mut Window, cx: &mut Context<Self>) {
+        let root = if self.search_scope == search_filter_panel::SearchScope::Everywhere {
+            PathBuf::new()
+        } else {
+            match self.active_tab().read(cx).location() {
+                Location::Search { root, .. } | Location::Library { file: root, .. } => root.clone(),
+                l => l.path().map(Path::to_path_buf).unwrap_or_default(),
+            }
+        };
+        if q.is_empty() {
+            return;
+        }
+        self.live_search = None;
+        self.search_mode = false;
+        self.scope_menu_open = false;
+        self.search_hist_sel = None;
+        let anchor = self.anchor_for_query(&q);
+        crate::settings::update(cx, |s| remember_search(&mut s.search_history, &q));
+        self.active_tab().clone().update(cx, |v, cx| {
+            v.query_anchor_ms = Some(anchor);
+            v.navigate(Location::Search { root, query: q }, cx);
+        });
+        self.focus_active(window, cx);
+        cx.notify();
     }
 
     fn render_suggestions(&self, p: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -7830,7 +7871,7 @@ impl Workspace {
     /// A menu, flyout or the Status Center is open: buttons under it show no tooltips (one
     /// would be painted over the popup).
     fn popups_open(&self, cx: &App) -> bool {
-        crate::fluent_menu::is_open(cx) || crate::flyout::is_open(cx) || self.ops.read(cx).open
+        crate::fluent_menu::is_open(cx) || crate::flyout::is_open(cx) || self.ops.read(cx).open || self.scope_menu_open
     }
 
     /// The strip of tabs across the title bar (issue 1790: not built while the tabs stand in the column at the left).
@@ -10180,30 +10221,31 @@ impl Workspace {
         let can_fwd = tab.can_forward(cx);
         let loc = tab.location().clone();
         let can_up = loc.parent().is_some();
-        // The Omnibar shows the search box only while it is being typed in; afterwards the path
-        // comes back and a small chip keeps the active query visible (and clearable).
         let searching = self.search_mode && front;
-        let active_query: Option<SharedString> = match &loc {
+        let active_query: Option<String> = match &loc {
             _ if searching => None,
-            Location::Search { query, .. } => Some(query.as_str().into()),
-            // (the box is the window's: which pane its text is in, the pane knows)
-            _ if pane.is_some() => tab.search_text().map(|q| q.to_string().into()),
+            Location::Search { query, .. } => Some(query.clone()),
+            _ if pane.is_some() => tab.search_text().map(str::to_string),
             _ => {
                 let text = self.search.read(cx).value();
-                (!text.is_empty()).then_some(text)
+                (!text.is_empty()).then(|| text.to_string())
             }
+        };
+        let active_filter_count = if searching {
+            search_filter_panel::parse_query(&self.search.read(cx).value()).active_filter_count()
+        } else {
+            active_query.as_deref().map(|q| search_filter_panel::parse_query(q).active_filter_count()).unwrap_or(0)
         };
 
         let editing = self.editing_address && front;
         let suggestions = if !front {
             None
-        } else if self.search_mode {
+        } else if searching {
             self.render_search_history(p, cx)
         } else {
             self.render_suggestions(p, cx)
         };
         let field: AnyElement = if searching {
-            // (Arabic or Persian typed here: Ctrl+A lit one letter, issue 2015; the rename boxes' way draws the whole selection)
             crate::text_menu::input(&self.search).appearance(false).clear_button(crate::t!("Temizle")).into_any_element()
         } else if editing {
             crate::text_menu::input(&self.address).appearance(false).into_any_element()
@@ -10211,37 +10253,8 @@ impl Workspace {
             self.render_breadcrumb(&loc, pane, p, window, cx).into_any_element()
         };
         let focused = editing || searching;
-        let chip = active_query.map(|q| {
-            rf_ui::a11y::button(h_flex().id("search-chip"), t!("Aramayı düzenle"))
-                .when(!chrome.compact, |d| d.flex_shrink_0())
-                .when(chrome.compact, |d| d.flex_shrink(1.).min_w(px(44.)))
-                .max_w(px(220.))
-                .h(px(24.))
-                .pl_2()
-                .gap_1()
-                .items_center()
-                .rounded(theme::RADIUS_SM)
-                .bg(p.selection)
-                .text_xs()
-                .tooltip(|_, cx| rf_ui::tooltip::label(t!("Aramayı düzenle"), cx))
-                .child(Icon::new(L::Search).size(icon::XS).text_color(p.accent))
-                .child(div().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().child(q))
-                .child(
-                    rf_ui::a11y::button(div().id("search-chip-x"), t!("Temizle"))
-                        .size(px(22.))
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(theme::RADIUS_SM)
-                        .hover(|s| s.bg(p.hover))
-                        .child(Icon::new(L::X).size(px(11.)))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(|this, _, window, cx| this.exit_search(window, cx))),
-                )
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(|this, _, window, cx| this.enter_search(window, cx)))
-        });
+        let chip_scope = search_filter_panel::SearchScope::from_location(&loc);
+        let chip = active_query.as_deref().and_then(|q| self.render_omnibar_chip(q, chip_scope, chrome.compact, p, cx));
         let modes = p.toggle_colors(p.text_secondary);
         let mode_btn = |id: &'static str, icon: L, on: bool, tip: &'static str, keys: &'static str, cx: &mut Context<Self>, f: fn(&mut Self, &mut Window, &mut Context<Self>)| {
             let icon = Icon::new(icon).size(toolbar::MODE_ICON).into_any_element();
@@ -10265,14 +10278,15 @@ impl Workspace {
             }))
             // (one group named for what it is now: the address, whose path is its description, or the search box)
             .role(Role::Group)
-            .aria_label(if searching { accessible_name(t!("Ara  (Ctrl+F)")) } else { t!("Adres").into() })
+            .aria_label(if searching { accessible_name(t!("Ara  (Ctrl+F)")) } else { SharedString::from(t!("Adres")) })
             .when(!searching, |d| d.aria_description(loc.path().map(|p| p.display().to_string()).unwrap_or_else(|| crate::i18n::td(&loc.title()).to_string())))
             .flex_1()
             .min_w(px(chrome.omnibar_min_w_px))
             .h(px(omnibar_h))
             .mx(px(chrome.omnibar_margin_x_px))
             .pl(px(if chrome.compact { 6. } else { 8. }))
-            .pr_1()
+            // Keep the last button inside the rounded capsule border (36 px tall => 18 px corner radius).
+            .pr(px(if explorer_look { 6. } else if chrome.compact { 8. } else { 10. }))
             .gap_1()
             .items_center()
             .when(explorer_look, |d| d.rounded(theme::RADIUS))
@@ -10288,11 +10302,24 @@ impl Workspace {
             .when(crate::seasonal::on(cx), |d| d.child(crate::seasonal::frost(if explorer_look { f32::from(theme::RADIUS) } else { 18. }, p.dark)))
             .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 if this.search_mode && ev.keystroke.key == "escape" {
+                    this.filter_panel_open = false;
                     this.exit_search(window, cx);
                     cx.stop_propagation();
                     return;
                 }
                 if this.search_mode {
+                    let k = &ev.keystroke;
+                    if cx.global::<crate::settings::Settings>().filter_arrow_navigation
+                        && !this.search.read(cx).value().trim().is_empty()
+                        && !k.modifiers.modified()
+                        && !k.modifiers.shift
+                        && matches!(k.key.as_str(), "up" | "down")
+                    {
+                        cx.stop_propagation();
+                        let tab = this.active_tab().clone();
+                        this.filter_arrow_used = tab.update(cx, |v, cx| v.step_filter_selection(k.key == "down", cx));
+                        return;
+                    }
                     this.search_history_key(ev, cx);
                 } else {
                     this.address_key(ev, window, cx)
@@ -10311,27 +10338,125 @@ impl Workspace {
             .children(suggestions)
             .children(chip)
             .when(!chrome.compact, |d| d.child(div().w(px(1.)).h(px(18.)).mx_1().bg(p.divider)))
-            // (issue 736: while searching, the globe widens the scope to every indexed drive —
-            // the scope a search on Home already has; the chip of a live everywhere-search is the same thing)
             .when(searching, |d| {
-                d.child(mode_btn("omni-scope", L::Network, self.search_everywhere, t!("Her yerde ara"), "", cx, |this, _, cx| {
-                    this.search_everywhere = !this.search_everywhere;
-                    if this.picker().is_some() {
-                        let on = this.search_everywhere;
-                        crate::settings::update(cx, |s| s.picker_search_everywhere = on);
-                    }
-                    cx.notify();
-                }))
+                let scope = self.search_scope;
+                let nested = scope != search_filter_panel::SearchScope::CurrentFolder;
+                let prefs = cx.global::<crate::settings::Settings>();
+                let live_on = search_filter_panel::live_search_enabled(
+                    scope,
+                    self.live_search_override,
+                    prefs.search_as_you_type,
+                    prefs.search_as_you_type_everywhere,
+                );
+                let live_override = self.live_search_override;
+                let reported = self.scope_btn_bounds.clone();
+                let scope_tip = SharedString::from(match scope {
+                    search_filter_panel::SearchScope::CurrentFolder => format!("{}  (Ctrl+Enter → {})", scope.label(), search_filter_panel::SearchScope::Subfolders.label()),
+                    _ => scope.label().to_string(),
+                });
+                let live_tip = match (live_override, live_on, scope) {
+                    (Some(true), _, _) => t!("Anlık arama açık (ayarları geçersiz kılar)"),
+                    (Some(false), _, _) => t!("Anlık arama kapatıldı (bu oturum için)"),
+                    (None, true, search_filter_panel::SearchScope::CurrentFolder) => t!("Anlık arama açık (Bu klasör)"),
+                    (None, true, _) => t!("Anlık arama açık (Ayarlar)"),
+                    (None, false, _) => t!("Anlık arama (tüm kapsamlar)"),
+                };
+                let scope_active = self.scope_menu_open || nested;
+                let scope_popover = front.then(|| self.render_scope_popover(p, cx)).flatten();
+                d.child(
+                    div()
+                        .relative()
+                        .flex_shrink_0()
+                        .child(
+                            rf_ui::a11y::button(h_flex().id("omni-scope"), scope.label())
+                                .relative()
+                                .flex_shrink_0()
+                                .h(px(24.))
+                                .px_1p5()
+                                .gap_1()
+                                .items_center()
+                                .rounded(theme::RADIUS_SM)
+                                .border_1()
+                                .border_color(if scope_active { p.accent } else { gpui::transparent_black() })
+                                .when(scope_active, |d| d.bg(p.selection))
+                                .hover(|s| s.bg(p.hover))
+                                .cursor_pointer()
+                                .text_xs()
+                                .text_color(if nested { p.accent } else { p.text_secondary })
+                                .when(!popups_open, |d| d.tooltip(move |_, cx| rf_ui::tooltip::text(scope_tip.clone(), cx)))
+                                .child(Icon::new(scope.icon()).size(icon::XS))
+                                .when(!chrome.compact, |d| d.child(div().whitespace_nowrap().child(scope.label())))
+                                .child(Icon::new(L::ChevronDown).size(icon::XS))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.scope_menu_open = !this.scope_menu_open;
+                                    if this.scope_menu_open {
+                                        this.filter_panel_open = false;
+                                    }
+                                    cx.notify();
+                                }))
+                                .when(front, |d| {
+                                    d.child(canvas(move |b, _, _| reported.set(b), |_, _, _, _| ()).absolute().inset_0())
+                                }),
+                        )
+                        .children(scope_popover),
+                )
+                .child(
+                    rf_ui::a11y::toggle_button(h_flex().id("omni-live"), live_tip, live_on)
+                        .flex_shrink_0()
+                        .size(px(24.))
+                        .items_center()
+                        .justify_center()
+                        .rounded(theme::RADIUS_SM)
+                        .border_1()
+                        .border_color(if live_on { p.accent } else { gpui::transparent_black() })
+                        .when(live_on, |d| d.bg(p.selection))
+                        .hover(|s| s.bg(p.hover))
+                        .cursor_pointer()
+                        .text_color(if live_on { p.accent } else { p.text_secondary })
+                        .when(!popups_open, |d| d.tooltip(move |_, cx| rf_ui::tooltip::label(live_tip, cx)))
+                        .child(Icon::new(L::Zap).size(icon::XS))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let prefs = cx.global::<crate::settings::Settings>();
+                            let was_on = search_filter_panel::live_search_enabled(
+                                this.search_scope,
+                                this.live_search_override,
+                                prefs.search_as_you_type,
+                                prefs.search_as_you_type_everywhere,
+                            );
+                            let next_on = !was_on;
+                            let setting_on = search_filter_panel::live_search_enabled(
+                                this.search_scope,
+                                None,
+                                prefs.search_as_you_type,
+                                prefs.search_as_you_type_everywhere,
+                            );
+                            this.live_search_override = if next_on == setting_on { None } else { Some(next_on) };
+                            if next_on {
+                                let q = this.search.read(cx).search_text().to_string();
+                                let anchor = this.anchor_for_query(&q);
+                                if let Some(tab) = this.tabs.get(this.active).map(|t| t.view().clone()) {
+                                    tab.update(cx, |v, cx| v.set_unified_query(q, anchor, cx));
+                                }
+                                this.schedule_live_search(cx);
+                            } else {
+                                this.live_search = None;
+                            }
+                            cx.notify();
+                        })),
+                )
             })
             .when(!chrome.compact, |d| {
                 d.child(mode_btn("omni-cmd", L::SquareChevronRight, self.palette.is_some(), t!("Komut paleti  (Ctrl+Shift+P)"), "Ctrl+Shift+P", cx, |this, window, cx| {
                     this.toggle_command_palette(window, cx)
                 }))
             })
-            .when(!chrome.compact || !searching, |d| {
+            .child({
                 let (tip, keys) = search_button_tip(&loc);
-                d.child(mode_btn("omni-search", L::Search, searching, tip, keys, cx, |this, window, cx| this.enter_search(window, cx)))
+                mode_btn("omni-search", L::Search, searching, tip, keys, cx, |this, window, cx| this.toggle_search(window, cx))
             })
+            .child(self.omnibar_filter_button(front, active_filter_count, chrome.mode_button_px, popups_open, p, cx))
             .on_click(cx.listener(|this, _, window, cx| {
                 if !this.editing_address && !this.search_mode {
                     this.begin_address_edit(window, cx);
@@ -10393,58 +10518,50 @@ impl Workspace {
     }
 
     fn enter_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // A cloud folder has no index root. An empty root would search every local drive.
-        if self.active_tab().read(cx).location().cloud_address().is_some() {
-            self.finish_address_edit();
-            let slot = self.filter_slot(cx);
-            if self.filter_open(slot, cx) {
-                self.filter_box(slot).clone().update(cx, |s, cx| s.focus(window, cx));
-            } else {
-                self.toggle_filter_bar(window, cx);
-            }
-            return;
-        }
-        // (the box may still hold what was searched in the other pane)
-        if self.panes_have_address(cx) && !self.search_mode {
-            let text = self.active_tab().read(cx).search_text().unwrap_or_default().to_string();
-            if self.search.read(cx).value() != text {
-                self.search.update(cx, |s, cx| s.set_value(text, window, cx));
-            }
+        // Keep the Filter popover hidden unless the user explicitly clicks the Filter button.
+        let loc = self.active_tab().read(cx).location().clone();
+        if !self.search_mode {
+            self.show_query_of_tab(window, cx);
         }
         self.search_mode = true;
         self.search_hist_sel = None;
         self.finish_address_edit();
-        // an active search keeps its scope: a search that runs everywhere searches everywhere until it says otherwise
-        self.search_everywhere = matches!(self.active_tab().read(cx).location(), Location::Search { root, .. } if root.as_os_str().is_empty())
-            // an Open/Save dialog remembers the globe from one dialog to the next (discussion 1231: a search there is mostly for a file
-            // somewhere else, as Listary's)
-            || (self.picker().is_some() && cx.global::<crate::settings::Settings>().picker_search_everywhere);
+        self.search_scope = if loc.cloud_address().is_some() {
+            search_filter_panel::SearchScope::CurrentFolder
+        } else {
+            let from_loc = search_filter_panel::SearchScope::from_location(&loc);
+            if from_loc == search_filter_panel::SearchScope::CurrentFolder
+                && self.picker().is_some()
+                && cx.global::<crate::settings::Settings>().picker_search_everywhere
+            {
+                search_filter_panel::SearchScope::Everywhere
+            } else {
+                from_loc
+            }
+        };
         self.clear_suggestions();
         self.search.update(cx, |s, cx| s.focus(window, cx));
         cx.notify();
     }
 
+    fn toggle_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.search_mode {
+            self.search_mode = false;
+            self.scope_menu_open = false;
+            self.search_hist_sel = None;
+            self.focus_active(window, cx);
+            cx.notify();
+        } else {
+            self.enter_search(window, cx);
+        }
+    }
+
     fn exit_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.search_mode = false;
-        self.search_hist_sel = None;
-        self.live_search = None;
-        self.search.update(cx, |s, cx| s.set_value("", window, cx));
-        if let Some(tab) = self.tabs.get(self.active).map(|t| t.view().clone()) {
-            tab.update(cx, |v, cx| {
-                // (the filter strip's text is not the search's to clear)
-                if !v.query_by_filter {
-                    v.set_query(String::new(), cx);
-                }
-                // leave a recursive search result back to its folder
-                // (a search started on Home has no folder: back to Home)
-                if let Location::Search { root, .. } = v.location().clone() {
-                    let from = v.places_searched(root, cx);
-                    v.navigate(from, cx);
-                }
-            });
-        }
+        self.filter_panel_open = false;
+        self.scope_menu_open = false;
+        self.clear_search_and_filters(window, cx);
         self.focus_active(window, cx);
-        cx.notify();
     }
 
     /// Command bar above the file list (Files' toolbar): create, clipboard and item commands on
@@ -10506,8 +10623,6 @@ impl Workspace {
         let command_width = if windows_theme && bar_w >= 1200. { toolbar::WIDE_COMMAND_WIDTH } else { toolbar::COMMAND_WIDTH };
         let sort_label = (windows_theme && bar_w >= 1200.).then(|| crate::i18n::tx("Sırala", "Sort"));
         let view_label = (windows_theme && bar_w >= 1200.).then(|| crate::i18n::tx("Görünüm", "View"));
-        let filter_on = self.filter_open(slot, cx);
-        let can_filter = filter_button_enabled(filter_on, tab.location());
         let cloud = tab.location().cloud_address().is_some() && !tab.loading && tab.error.is_none();
         // the shares of a server are not renamed, cut or deleted (`status_center::has_root`), and nothing is made or pasted beside them
         let shares = tab.location().path().is_some_and(|p| rf_win::network::server_root(p).is_some());
@@ -10631,10 +10746,23 @@ impl Workspace {
                 .when(!(windows_icons && id == "cb-more"), |d| d.child(div().text_color(p.text_secondary).child(toolbar_icon(L::ChevronDown))))
                 .when(enabled, |d| {
                     d.hover(|s| s.bg(p.hover)).active(|s| s.bg(p.pressed)).on_click(cx.listener(move |this, _ev: &ClickEvent, window, cx| {
+                        // Clicking Sort & group while its menu is open (or just closed by focus loss) toggles it closed instead of reopening.
+                        if id == "cb-sort" {
+                            if crate::fluent_menu::is_open_tag("cb-sort", cx) {
+                                crate::fluent_menu::close(window, cx);
+                                return;
+                            }
+                            if crate::fluent_menu::take_just_closed("cb-sort") {
+                                return;
+                            }
+                        }
                         let menu = which(this, cx);
                         // drop down from under the button (the bar's bottom edge), its left edge under the button's
                         let pos = menu_pos(spot.get());
                         this.active_tab().clone().update(cx, |v, cx| v.show_bar_menu(menu, pos, window, cx));
+                        if id == "cb-sort" {
+                            crate::fluent_menu::tag_open("cb-sort", cx);
+                        }
                     }))
                 })
                 .child(canvas(move |b, _, _| reported.set(b), |_, _, _, _| ()).absolute().top_0().left_0().size_full())
@@ -11100,11 +11228,6 @@ impl Workspace {
                 let mut els: Vec<AnyElement> = Vec::new();
                 for key in order {
                     let el: Option<AnyElement> = match key.as_str() {
-                        "filter" => on("filter").then(|| {
-                            toggle("cb-filter", L::ListFilter, t!("Filtrele"), "", filter_on, can_filter, crate::toolbar_layout::Look::Icon, cx, Self::toggle_filter_bar)
-                                .flex_shrink_0()
-                                .into_any_element()
-                        }),
                         "sort" => (!windows_theme && on("sort")).then(|| drop("cb-sort", L::ArrowUpDown, None, "Sırala ve gruplandır", can_organize, look("sort"), cx, |_, _| crate::ctx_menu::BarMenu::Sort).into_any_element()),
                         "view" => (!windows_theme && on("view")).then(|| {
                             drop("cb-view", L::LayoutGrid, None, "Görünüm", true, look("view"), cx, move |this, _| crate::ctx_menu::BarMenu::View { dual: this.tabs[this.active].right.is_some(), shelf: this.shelf_open }).into_any_element()
@@ -16044,7 +16167,7 @@ impl Render for Workspace {
         if dialog_closed && self.editing_address && !self.address.read(cx).focus_handle(cx).is_focused(window) {
             self.finish_address_edit();
         }
-        if dialog_closed && self.search_mode && !self.search.read(cx).focus_handle(cx).is_focused(window) {
+        if dialog_closed && self.search_mode && !self.filter_panel_open && !self.scope_menu_open && !self.search.read(cx).focus_handle(cx).is_focused(window) {
             self.search_mode = false;
             self.search_hist_sel = None;
         }
@@ -16273,19 +16396,9 @@ impl Render for Workspace {
             t if own_address => [Some(&t.left), t.right.as_ref()].into_iter().flatten().map(|v| v.read(cx).location().clone()).collect(),
             _ => vec![self.bars_pane(cx).read(cx).location().clone()],
         };
-        let shows_files = shown.iter().any(lists_files);
         let show_commandbar = shown.iter().any(|loc| has_commandbar(loc, on_home));
         // (Settings → `dual_pane_own_toolbar`: each pane draws its own further down)
         let own_toolbar = self.panes_have_toolbar(cx);
-        if std::mem::replace(&mut self.bars_in_panes, own_toolbar) && !own_toolbar {
-            // (one pane is left, or the setting went off: a strip that was open over the pane goes on as the shared one)
-            let was_open = self.bars_pane(cx).update(cx, |v, _| {
-                let shown = v.filter_row_shown();
-                v.filter_row = false;
-                shown
-            });
-            self.filter_bar |= was_open;
-        }
         let bar_drawn = show_commandbar && show_toolbar && !own_toolbar;
         let commandbar = bar_drawn.then(|| {
             let bar = self.render_commandbar(None, &p, window, cx);
@@ -16294,9 +16407,6 @@ impl Render for Workspace {
         // (Settings › "The command bar over the list only" keeps it over the list in the Windows look too, clear of the sidebar)
         let over_list = cx.global::<crate::settings::Settings>().commandbar_over_list;
         let (top_commandbar, content_commandbar) = if windows_theme && !over_list { (commandbar, None) } else { (None, commandbar) };
-        // the filter strip acts on the tab's list: a page without one (Settings…, and Home even when it keeps the command bar) does
-        // not show it; it is still open and comes back with a page that has a list
-        let filter_strip = if shows_files && !own_toolbar { self.render_filter_bar(None, &p, window, cx) } else { None };
         // Adaptive layout (as Files does): a narrow window gives the list its room first by
         // hiding the preview, then the sidebar. The settings themselves are not changed.
         // (`show_sidebar`, above)
@@ -16619,7 +16729,7 @@ impl Render for Workspace {
                 let durations = cx.global::<crate::settings::Settings>().statusbar_media_duration;
                 // Settings → `dual_pane_own_address`: a whole address row over each pane, in place of the strip. The window's own buttons
                 // are in the command bar; on a page without one, in the row at the top right.
-                let bar_above = content_commandbar.is_some() || filter_strip.is_some();
+                let bar_above = content_commandbar.is_some();
                 let mut addresses = [None, None];
                 if own_address {
                     for right in [false, true] {
@@ -16634,9 +16744,8 @@ impl Render for Workspace {
                     for (is_right, view) in [(false, &tab_state.left), (true, right)] {
                         let loc = view.read(cx).location().clone();
                         let bar = (show_toolbar && has_commandbar(&loc, on_home)).then(|| self.render_pane_toolbar(is_right, &p, window, cx));
-                        let strip = if lists_files(&loc) { self.render_filter_bar(Some(is_right), &p, window, cx) } else { None };
-                        if bar.is_some() || strip.is_some() {
-                            toolbars[usize::from(is_right)] = Some(div().flex_none().w_full().children(bar).children(strip).into_any_element());
+                        if let Some(bar) = bar {
+                            toolbars[usize::from(is_right)] = Some(div().flex_none().w_full().child(bar).into_any_element());
                         }
                     }
                 }
@@ -17457,7 +17566,6 @@ impl Render for Workspace {
                             .when(left_inset > 0., |d| d.ml_2())
                             .when(!windows_theme && compact, |d| d.rounded_tl(theme::RADIUS).border_l_1().border_t_1().border_color(p.border))
                             .children(content_commandbar)
-                            .children(filter_strip)
                             // (in the Open / Save dialog, a click in the list is the user's own pick: PickSession::touched)
                             .child(div().flex_1().min_h_0().flex().flex_col().when(self.picker.is_some(), |d| {
                                 d.capture_any_mouse_down(cx.listener(|this, _: &MouseDownEvent, _, _| {
@@ -17602,6 +17710,12 @@ impl Render for Workspace {
                 &self.ops,
                 &p,
                 theme::titlebar_h() + px(if windows_theme { 60. } else { theme::address_row_h(false) - 4. }),
+                cx,
+            ))
+            .children(self.render_filter_popover(
+                f32::from(theme::titlebar_h() + px(theme::address_row_h(windows_theme))) + 4.,
+                &p,
+                window,
                 cx,
             ))
             .children(crate::status_center::update_toast(&p, self.picker.is_some(), cx.global::<crate::settings::Settings>().dismissed_update.as_deref()))

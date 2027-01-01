@@ -2222,6 +2222,8 @@ pub struct Settings {
     pub calculate_folder_sizes: bool,
     /// The search box searches the subfolders while it is typed in; off: it filters the folder shown, and Enter searches.
     pub search_as_you_type: bool,
+    /// When the search scope is "Search everywhere", search every location while typing without waiting for Enter (off).
+    pub search_as_you_type_everywhere: bool,
     /// The Home page is named "This PC" in the sidebar, on its tab and in the address bar (off).
     pub home_as_this_pc: bool,
     /// The disk usage page's list, as wide as its divider was last dragged.
@@ -3533,6 +3535,7 @@ impl Default for Settings {
             binary_prefixes: false,
             calculate_folder_sizes: false,
             search_as_you_type: false,
+            search_as_you_type_everywhere: false,
             home_as_this_pc: false,
             disk_list_width: 430.,
             folder_sizes_button: false,

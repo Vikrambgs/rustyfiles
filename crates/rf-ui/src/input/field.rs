@@ -106,6 +106,7 @@ impl RenderOnce for Input {
             let hover = theme.text.opacity(input::HOVER);
             let pressed = theme.text.opacity(input::PRESS);
             frame = frame.child(h_flex().id("field-button").role(gpui::Role::Button).aria_label(label)
+                .tooltip(move |_, cx| crate::tooltip::label(label, cx))
                 .size(input::BUTTON).flex_shrink_0().justify_center().rounded(radius::SMALL).cursor_pointer()
                 .hover(move |d| d.bg(hover)).active(move |d| d.bg(pressed))
                 .on_mouse_down(MouseButton::Left, |_, window, cx| {

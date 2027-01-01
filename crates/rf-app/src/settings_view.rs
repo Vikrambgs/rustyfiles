@@ -6285,7 +6285,7 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         move || {
             use crate::toolbar_layout::{Look, SEP};
             // (key, id, label, off unless asked for)
-            const BUTTONS: [(&str, &str, &str, bool); 41] = [
+            const BUTTONS: [(&str, &str, &str, bool); 40] = [
                 ("new", "tb-new", "Yeni", false),
                 ("newfolder", "tb-newfolder", "Yeni klasör", true),
                 ("cut", "tb-cut", "Kes", false),
@@ -6322,7 +6322,6 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 ("viewphotos", "tb-viewphotos", "Fotoğraf görünümü", true),
                 ("viewcolumns", "tb-viewcolumns", "Sütun görünümü", true),
                 ("more", "tb-more", "Diğer", false),
-                ("filter", "tb-filter", "Filtrele", false),
                 ("sort", "tb-sort", "Sırala ve gruplandır", false),
                 ("view", "tb-view", "Görünüm", false),
                 ("preview", "tb-preview", "Önizleme paneli", false),
@@ -7695,6 +7694,13 @@ fn files(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         t!("Yazarken alt klasörlerde de ara"),
         Some(t!("Arama kutusu Enter beklemeden açık klasörün tamamını arar; kapalıyken yalnızca görünen klasör süzülür")),
         sw("search-as-you-type", p, s.search_as_you_type, |s, v| s.search_as_you_type = v),
+    ));
+    v.push(card(
+        p,
+        L::Search,
+        t!("Yazarken her yerde de ara"),
+        Some(t!("Arama kapsamı Her yerde ara iken Enter beklemeden tüm konumlarda arar; kapalıyken aramak için Enter gerekir")),
+        sw("search-as-you-type-everywhere", p, s.search_as_you_type_everywhere, |s, v| s.search_as_you_type_everywhere = v),
     ));
     v.push(card(
         p,

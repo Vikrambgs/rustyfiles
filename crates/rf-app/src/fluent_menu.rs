@@ -496,6 +496,39 @@ struct HostState {
     passive: bool,
     wins: Wins,
     on_dismiss: OnDismiss,
+    /// Optional button tag (e.g. `"cb-sort"`) so clicking the same toolbar button closes the menu instead of reopening it.
+    anchor: Option<&'static str>,
+}
+
+thread_local! {
+    static LAST_ANCHOR_CLOSED: std::cell::Cell<Option<(&'static str, Instant)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Tags the currently open menu with the button that opened it.
+pub fn tag_open(tag: &'static str, cx: &mut App) {
+    if let Some(mut h) = host(cx) {
+        h.anchor = Some(tag);
+        cx.set_global(Host(Some(h)));
+    }
+}
+
+/// Whether the currently open menu was opened by `tag`.
+pub fn is_open_tag(tag: &'static str, cx: &App) -> bool {
+    host(cx).is_some_and(|h| h.anchor == Some(tag))
+}
+
+/// Returns true (once) when `tag`'s menu just closed because focus left it (e.g. clicking its own button).
+pub fn take_just_closed(tag: &'static str) -> bool {
+    LAST_ANCHOR_CLOSED.with(|c| {
+        if let Some((k, t)) = c.get()
+            && k == tag
+            && t.elapsed() < Duration::from_millis(350)
+        {
+            c.set(None);
+            return true;
+        }
+        false
+    })
 }
 
 struct Host(Option<HostState>);
@@ -655,7 +688,7 @@ fn show_ex(
         let m = view.read(cx);
         m.classic.is_none() && (has_shell_row(&m.root) || m.held.contains_key("more"))
     };
-    let state = HostState { main, view: view.clone(), restore, waiting, popup: false, passive, wins: Default::default(), on_dismiss: Default::default() };
+    let state = HostState { main, view: view.clone(), restore, waiting, popup: false, passive, wins: Default::default(), on_dismiss: Default::default(), anchor: None };
     if waiting {
         // A worker's answer can already be in hand while the menu still has only our rows. Creating the window now would
         // show that short menu for one frame, then open another one higher up the screen (issue 1998).
@@ -1007,6 +1040,11 @@ fn tell_dismissed(on_dismiss: &OnDismiss, cx: &mut App) {
 
 fn close_inner(restore_window: bool, window: &mut Window, cx: &mut App) {
     let Some(h) = host(cx) else { return };
+    if !restore_window
+        && let Some(tag) = h.anchor
+    {
+        LAST_ANCHOR_CLOSED.with(|c| c.set(Some((tag, Instant::now()))));
+    }
     cx.set_global(Host(None));
     if h.waiting {
         // (closed while it waited, by a window that is no longer in front: as above)
@@ -3250,5 +3288,13 @@ mod tests {
         }
         // Submenu placement uses the parent's own width rather than the child's.
         assert_eq!(super::submenu_x_for(100., 180., 260., 0., 1920., false), 278.);
+    }
+
+    #[test]
+    fn a_menu_just_closed_for_a_button_is_consumed_once() {
+        super::LAST_ANCHOR_CLOSED.with(|c| c.set(Some(("cb-sort", std::time::Instant::now()))));
+        assert!(!super::take_just_closed("cb-view"), "a different button is not swallowed");
+        assert!(super::take_just_closed("cb-sort"), "the button whose menu just closed toggles off");
+        assert!(!super::take_just_closed("cb-sort"), "the next click opens it again");
     }
 }
